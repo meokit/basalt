@@ -1,0 +1,58 @@
+# USB4 expert worker for the Flash 1214 IQ2_XXS pack
+
+Standalone fork experiment. The CUDA server does not yet call this worker.
+The two Linux machines need exclusive access to an existing DSX tbstream
+device on each end. No driver or privilege changes are needed. The application
+protocol differs from DSX. Stop other clients and workers before opening
+the devices. Use only on a trusted point-to-point link.
+
+## Setup
+
+Copy this directory to both machines. Run commands from that directory.
+Set LLAMA_DIR to a llama.cpp tree (default ~/llama.cpp). The worker uses
+its GGML quantization tables and ROCm hipcc for gfx1151. The checker links
+the host's built libggml-base from build/bin.
+
+1. On Halo run `bash build.sh worker` and `python3 stage.py receive` in
+   a directory with space for the 146.1 GiB expert section.
+2. On the CUDA host run `bash build.sh check` and
+   `python3 stage.py send /path/to/flash1214.basalt`.
+   Wait for the receiver to verify both SHA-256 checksums. Staging
+   creates new files only. Use a fresh directory for another pack.
+3. On Halo run `./halo-worker 64`. For optional warmup pass a second
+   argument naming a text file with one zero-based layer and expert ID
+   per line. Each mapped slot holds the largest expert in the pack.
+   Slots are allocated on demand and replaced in LRU order. At 64 slots
+   the mapped pool uses up to 737 MiB. A miss performs a synchronous
+   local file read. Choose a larger pool for sustained use.
+4. On the host run `timeout 120 ./halo-check /path/to/flash1214.basalt`.
+   Stop the worker with Ctrl-C after testing. Restart both processes
+   after an interrupted transfer to avoid reusing partial frames.
+
+## Interface
+
+wire.hpp defines a synchronous little-endian FP32 request for a single
+token, one layer and 1–6 routed experts. Supply the first eight bytes
+of the expert section digest, a sequence number, layer-specific SwiGLU
+limit (zero disables clipping), expert IDs, routing weights and the
+5120-element normalized input. The reply contains a weighted sum, echo
+sequence and cache miss count. The model ID detects accidental mismatches
+and does not authenticate the peer.
+
+The worker supports the mixed GGML formats in the v5 expert layout for
+this pack. It uses full-precision activations. The host checker compares
+against CPU GGML dequantization and double accumulation. This does not
+establish parity with the CUDA engine's quantized activation path.
+Warm timings include the USB4 round trip and two HIP launches.
+
+The checker exercises all 40 layers with deterministic random activations,
+including clipped and unclipped cases. Use six cache slots for the eviction
+test. The final repeat of layer zero must match the initial response exactly.
+The timing loop uses layer 25 with 10 warmups and 100 samples per width.
+The worker exits on stream EOF. Start it in a shell with render group
+access and the ROCm libraries available. For a non-system ROCm installation
+set `LD_LIBRARY_PATH=/opt/rocm/lib` if needed.
+
+Tested with the 0.10.0 Flash 1214 UD-IQ2_XXS pack, llama.cpp revision
+`ebd048fc5e4b43ec4e0b4abe0b9bf66e1724dad0` on the worker and
+`52d42686560a9e8f441f9b9780c8890c37d2802d` on the checker.

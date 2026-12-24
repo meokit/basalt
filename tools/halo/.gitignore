@@ -1,0 +1,8 @@
+/halo-check
+/halo-worker
+/experts
+/experts.layout
+/experts.id
+/*.part
+/*.log
+/__pycache__/
