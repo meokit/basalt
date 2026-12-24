@@ -113,6 +113,9 @@ public:
         : m_(m), g_(m.geo()), ops_(ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
     // prefill_ffn.cpp
     ~PrefillFfnImpl() override;
+    void* attention_loan() const override {
+        return compact_ && cap_ >= prefillp::kGroupRows ? rows_ : nullptr;
+    }
     bool init(std::string& err);
     bool prime_files(int il, int rows, std::string& err) override;
     void chunk_layers(const std::vector<int>& tokens) override;
@@ -131,6 +134,7 @@ private:
 
     struct Share {
         CpuRows cpu;
+        bool compact = false;
         int64_t cpu_at = 0;                      // the CPU rows' first row in the layer's rows
         bool peer = false;                       // the second card took a share
         const float* peer_acc = nullptr;         // non-null when PeerShare reduced into [T, n_embd] on main
@@ -263,6 +267,7 @@ private:
     int cap_;
     const int device_;    // the card this runs on (the main device with one card)
     const int tier_lo_;   // the global layer its tier's layer 0 covers: a tier call's index is il - tier_lo_
+    bool compact_ = false;
     int64_t max_rows_ = 0;               // (token, slot) rows one launch handles
     size_t slot_ = 0;
     std::vector<void*> dev_, pinned_;

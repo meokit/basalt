@@ -90,6 +90,14 @@ has at most four tokens. Groups of three use a three-column tile.
 Frames with no repeats fall back to MMVQ. The number of rows returned
 across USB4 stays the same. Large prefill chunks still use the local path.
 
+In peer GPU mode, Flash 1214 can route up to 16,384 tokens from one
+prompt together. Both halves then share expert weight loads at each
+layer. Attention runs in smaller blocks and borrows the routed output
+buffer before the FFN starts. The FFN accumulates each launch into FP32
+token outputs, so rounding can differ from a single final reduction.
+The planner selects a smaller window when memory is tight. This path
+does not combine prompts from different clients.
+
 Both Q8_1 paths expand IQ2 and IQ3 sign bits with packed integer
 arithmetic on gfx1151. This relies on the nonzero magnitudes in the
 GGML IQ2_XXS, IQ2_XS, IQ2_S and IQ3_XXS grids.

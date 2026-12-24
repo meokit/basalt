@@ -37,6 +37,10 @@ void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, flo
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tokens, int n_rows, int n, float* out,
                          void* stream, const float* extra = nullptr);
 
+// Add just the map entries in [first,first+count). The rows buffer starts at first.
+void accumulate_routes(const float* rows, const int32_t* map, const float* w, int tokens, int n, int first, int count,
+                       float* out, void* stream);
+
 /// dst[r][c] = fp16(x[tok[r]][c]) for r < rows, c < n (row-major FP16 bits for STQ/EXL3 prefill GEMM).
 void gather_f32_to_f16(const float* x, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream);
 
@@ -53,6 +57,8 @@ void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, 
 class PrefillFfn {
 public:
     virtual ~PrefillFfn() = default;
+    // Scratch is valid only on the layer stream before prepare_routed and after join.
+    virtual void* attention_loan() const { return nullptr; }
     /// Start a bounded set of file reads while the layer computes attention.
     virtual bool prime_files(int layer, int rows, std::string& err) = 0;
     /// Starts async D2H of router `ids` on a side stream right after the router kernel on `stream`, and primes the

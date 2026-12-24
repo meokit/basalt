@@ -311,10 +311,11 @@ bool KernelOps::attention_batch(int il, int64_t pos0, int n_tokens, const int32_
     return batch_->run(il, pos0, n_tokens, x, out, stream, err);
 }
 
-bool KernelOps::open_batch(int max_tokens, std::string& err) {
+bool KernelOps::open_batch(int max_tokens, std::string& err, void* loan) {
     core::OnDevice here(dev_);   // the batch attention's workspaces live on this card
     batch_.reset();
     AttnCaches c;
+    c.loan = loan;
     c.ring = &ring_;
     c.comp_kv = &comp_kv_;
     c.comp_ik = &comp_ik_;

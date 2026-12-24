@@ -15,6 +15,7 @@ class DsModel;
 
 /// The per-layer caches the decode path and the batch path share (owned by the decode ops).
 struct AttnCaches {
+    void* loan = nullptr;   ///< non-owning FFN output slab sized by compact_rows
     CacheFormat format = CacheFormat::Fp8;       ///< the rows' format (--kv)
     std::vector<uint8_t*>* ring = nullptr;       ///< window rows [kWindowSlots][win_row_bytes] per layer
     std::vector<uint8_t*>* comp_kv = nullptr;    ///< compressed rows of the kv-source layers

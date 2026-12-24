@@ -97,9 +97,12 @@ public:
         int64_t w_count = 0;                      ///< floats in w_main (<= Dims::max_rows)
         float* acc_dst = nullptr;                 ///< main card: [n_tokens, n_embd] reduced sum destination
         bool active = false;                      ///< out: true when this run uses peer-side reduction
+        int64_t raw_capacity = 0;                 ///< optional raw destination bound, in rows
     };
     /// Whether the second card currently has free headroom for a temporary [n_tokens, n_embd] FP32 reduction buffer.
     bool can_reduce(int n_tokens) const;
+    /// Reserve the accumulator for a bounded destination before submitting unique routes.
+    bool reserve_reduce(int n_tokens, int64_t weight_count);
     /// Maximum experts `prepare` can stage ahead across all staging buffers (`stage_bufs * launch_experts`).
     int stage_capacity() const;
     /// Frees any temporary peer-side reduction buffer so idle / decode paths retain full free VRAM.

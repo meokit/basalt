@@ -472,6 +472,12 @@ bool PeerShare::can_reduce(int n_tokens) const {
     return cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= need + kReduceHeadroom;
 }
 
+bool PeerShare::reserve_reduce(int n_tokens, int64_t weight_count) {
+    if (!m_ || n_tokens <= 0 || n_tokens > m_->d.max_tokens ||
+        weight_count <= 0 || weight_count > m_->d.max_rows) return false;
+    return m_->ensure_reduce((size_t) n_tokens * m_->d.n_embd * sizeof(float));
+}
+
 int PeerShare::stage_capacity() const { return m_ ? m_->d.stage_bufs * m_->d.launch_experts : 0; }
 
 void PeerShare::release_reduce() {
@@ -600,6 +606,10 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
     }
     const size_t acc_bytes = n_tokens > 0 ? (size_t) n_tokens * (size_t) d.n_embd * 4 : 0;
     const bool use_reduce = all_pairs && r > n_tokens && n_tokens > 0 && m.ensure_reduce(acc_bytes);
+    if (!use_reduce && reduce && reduce->raw_capacity > 0 && r > reduce->raw_capacity) {
+        err = "peer share: raw result exceeds the bounded destination";
+        return false;
+    }
     if (use_reduce) reduce->active = true;
     const int64_t w_count = use_reduce ? reduce->w_count : 0;
     float* const acc_dst = use_reduce ? reduce->acc_dst : nullptr;

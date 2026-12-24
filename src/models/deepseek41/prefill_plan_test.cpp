@@ -144,6 +144,24 @@ int main() {
     {
         Dims flash = d;
         flash.n_expert = 384;
+        CHECK(!compact_output(flash, kHomeChunk));
+        CHECK(runtime_chunk_bytes(flash, kMaxChunk, 128000) == chunk_bytes(flash, kMaxChunk, 128000));
+        flash.peer_group = true;
+        CHECK(!compact_output(flash, kGridChunk));
+        CHECK(compact_output(flash, kHomeChunk));
+        CHECK(compact_output(flash, kGroupRows));
+        CHECK(compact_output(flash, kMaxChunk));
+        Dims smaller = flash;
+        smaller.n_expert = 256;
+        CHECK(!compact_output(smaller, kMaxChunk));
+        CHECK(compact_rows(flash, kHomeChunk) == 8192 + 384 + 12288);
+        CHECK(compact_rows(flash, kMaxChunk) == 16384 + 384 + 16384);
+        CHECK(runtime_chunk_bytes(flash, kMaxChunk, 128000) + kAttentionLoan +
+              (5ull * kMaxChunk + 6ull * kMaxChunk - compact_rows(flash, kMaxChunk)) * 5120 * 4 ==
+              workspace_bytes(flash, kMaxChunk));
+        flash.stq_dq_bytes = 1;
+        CHECK(!compact_output(flash, kMaxChunk));
+        flash.stq_dq_bytes = 0;
         CHECK(stage_rows(6, 8192, 384) == 12288);
         CHECK(stage_rows(6, 4096, 384) == kStageRows);
         CHECK(stage_rows(6, 16384, 384) == kStageRows);

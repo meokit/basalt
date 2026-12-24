@@ -300,16 +300,28 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         plan_t = tokens;
         fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
     }
+    if (!beside && !split_ && !retained && fit.chunk <= prefillp::kHomeChunk) {
+        for (int cap : {prefillp::kMaxChunk, prefillp::kGroupRows, prefillp::kHomeChunk}) {
+            if (plan_t >= cap && prefillp::compact_output(d, cap) &&
+                prefillp::runtime_chunk_bytes(d, cap, plan_t) + margin <= free_b) {
+                fit.chunk = cap;
+                break;
+            }
+        }
+    }
     if (!fit.chunk) {
         err = "deepseek41: " + fit.error;
         return false;
     }
-    for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap /= 2) {
+    for (int cap = fit.chunk; cap >= prefillp::kMinChunk;
+         cap = cap == prefillp::kMaxChunk && !split_ && prefillp::compact_output(d, cap) ? prefillp::kGroupRows :
+               cap == prefillp::kGroupRows ? prefillp::kHomeChunk : cap / 2) {
         std::string e;
         LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
         void* sts[2] = {stream_on(0), stream_on(head_)};
         prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
-        const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
+        const uint64_t after = prefillp::compact_output(d, cap) ? margin :
+            prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
         bool fits = prefill_ != nullptr;
         for (int c = 0; fits && c < nc_; ++c) {
             uint64_t f = 0;

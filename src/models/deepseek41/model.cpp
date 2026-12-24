@@ -365,6 +365,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
 prefillp::Dims DsModel::prompt_dims() const {
     const Geometry& g = pack_.geo;
     prefillp::Dims d;
+    d.peer_group = gpus_.mode == program::GpuMode::Peer && cards() == 1;
     d.n_embd = g.n_embd;
     d.n_used = g.n_used;
     d.n_expert = g.n_expert;

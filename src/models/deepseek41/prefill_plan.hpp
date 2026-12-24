@@ -121,7 +121,21 @@ struct Dims {
     uint64_t engram_row_bytes = 0;    // one token's raw Engram rows, staged for the card to expand
     uint64_t attn_fixed_bytes = 0, attn_token_bytes = 0;   // the batched attention's workspaces
     uint64_t stq_dq_bytes = 0;        // double-buffered FP16 dequant weights + cuBLAS room for STQ/EXL3 packs (0 otherwise)
+    bool peer_group = false;
 };
+
+// Peer GGML Flash PP: keep the normal slot and tier plans. At run time
+// a larger group can consume the space saved by reducing each expert launch.
+constexpr int kGroupRows = 11264;
+// Estimated scratch credits only. The borrower checks actual padded allocation sizes.
+constexpr uint64_t kPartialLoan = 416ull << 20;
+constexpr uint64_t kAttentionLoan = 484ull << 20;
+static_assert(kMaxChunk == 2 * kHomeChunk);
+
+inline bool compact_output(const Dims& d, int cap) {
+    return d.peer_group && (cap == kHomeChunk || cap == kGroupRows || cap == kMaxChunk) &&
+           d.n_used == 6 && d.n_expert == 384 && d.n_embd == 5120 && d.n_ff_exp == 2304 && !d.stq_dq_bytes;
+}
 
 /// Device bytes that grow with the chunk: streams and scratch rows, router outputs, the expert inputs, the experts' rows
 /// with their row map, the chunk's q8 input buffer, and the attention's positions and selected rows.
@@ -140,7 +154,7 @@ inline int64_t stage_rows(int64_t n_used, int chunk, int64_t experts = 0) {
     // Flash 1214: 32 experts average 4096 routed rows at 8K. Allow 3x skew,
     // including a single expert receiving every token. Split larger groups
     // at expert boundaries rather than halving the entire prompt chunk.
-    if (experts == 384 && n_used == 6 && chunk == kHomeChunk) return 3 * kHomeChunk / 2;
+    if (experts == 384 && n_used == 6 && (chunk == kHomeChunk || chunk == kGroupRows)) return 3 * kHomeChunk / 2;
     const int64_t rows = (int64_t) chunk * n_used, least = (int64_t) kShortChunk * n_used;
     return rows < least ? least : rows > kStageRows ? kStageRows : rows;
 }
@@ -170,6 +184,19 @@ inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
     const int64_t pairs = (int64_t) (chunk < tokens ? chunk : tokens) * d.n_used;
     // STQ/EXL3 packs do not run the MMQ read-ahead ring, so they do not allocate ahead_bytes(d).
     return workspace_bytes(d, chunk) + (d.stq_dq_bytes == 0 && pairs >= kAheadPairs ? ahead_bytes(d) : 0);
+}
+
+// Charge one peer return, the pinned CPU output limit, and one MMQ launch.
+inline int64_t compact_rows(const Dims& d, int cap) {
+    return cap + std::min<int64_t>(d.n_expert, kShareRows) + stage_rows(d.n_used, cap, d.n_expert);
+}
+
+inline uint64_t runtime_chunk_bytes(const Dims& d, int cap, int tokens) {
+    if (!compact_output(d, cap)) return chunk_bytes(d, cap, tokens);
+    const auto saved = ((int64_t) cap * d.n_used - compact_rows(d, cap)) * d.n_embd * 4;
+    const uint64_t loan = cap == kMaxChunk ? kAttentionLoan + 5ull * cap * d.n_embd * sizeof(float) :
+                          cap == kGroupRows ? kPartialLoan : 0;
+    return workspace_bytes(d, cap) - saved - loan;
 }
 
 /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.

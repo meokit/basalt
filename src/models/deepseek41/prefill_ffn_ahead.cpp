@@ -86,6 +86,7 @@ bool PrefillFfnImpl::start_peer(int il, int T, const float* x, const float* w, c
     red.w_main = w;
     red.w_count = (int64_t) T * K;
     red.acc_dst = dst;
+    if (compact_ && (int64_t) T * K > max_rows_) red.raw_capacity = T;
     if (!sh->run(share_layer(il), x, T, ex, dst, stream, err, w ? &red : nullptr, input_ready_event)) return false;
     if (red.active) {
         peer_acc = dst;
@@ -203,7 +204,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
                 std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err, void* input_ready_event) {
     const int K = g_.n_used;
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
-    if ((int64_t) T * K >= prefillp::kAheadPairs) return true;
+    if (!s.compact && (int64_t) T * K >= prefillp::kAheadPairs) return true;
     int pinned = 0;
     for (int e : used) pinned += tier_->locate(tl, e).pinned != nullptr;
     if (pinned == 0 && !tier_->peer()) return true;
@@ -252,12 +253,32 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         for (int e : ram) ram_rows.push_back((int64_t) by[(size_t) e].size());
         const int take = peer_count(tl, ram_rows, main_rows, main_bytes, peer_rows, T, /*use_lead=*/false);
         peer.insert(peer.end(), ram.begin(), ram.begin() + take);
+        // Compact output has room for at most T peer rows. Secure the reduction
+        // before dispatch, or keep excess experts on the local file path.
+        if (s.compact) {
+            int64_t count = 0;
+            bool unique = true;
+            for (int e : peer) {
+                int last = -1;
+                for (int p : by[e]) {
+                    if (last == p / K) unique = false;
+                    last = p / K;
+                }
+                count += by[e].size();
+            }
+            if (count > T && (!unique || !w || !active_share(tl)->reserve_reduce(T, (int64_t) T * K))) {
+                while (count > T) {
+                    count -= by[peer.back()].size();
+                    peer.pop_back();
+                }
+            }
+        }
         for (int e : peer) stays[(size_t) e] = 1;
     }
     if (cpu.pair.empty() && peer.empty()) return true;
     used.erase(std::remove_if(used.begin(), used.end(), [&](int e) { return stays[(size_t) e] != 0; }), used.end());
     int64_t at = 0;
-    for (int e : used) at += (int64_t) by[(size_t) e].size();
+    if (!s.compact) for (int e : used) at += (int64_t) by[(size_t) e].size();
     if (!peer.empty()) {
         if (!start_peer(il, T, x, w, by, peer, at, at, map_h, s.peer_acc, stream, err, input_ready_event)) return false;
         s.peer = true;
@@ -265,6 +286,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         s.peer_share = active_share(tl);
         s.peer_stream = stream;
     }
+    if (s.compact && s.peer_acc) at = T;
     s.cpu_at = at;
     for (size_t i = 0; i < cpu.pair.size(); ++i) map_h[(size_t) cpu.pair[i]] = (int32_t) (at + (int64_t) i);
     if (cpu.pair.empty()) return true;

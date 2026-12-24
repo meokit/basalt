@@ -46,6 +46,32 @@ __global__ void k_wsum_tokens(const float* rows, const int32_t* map, const float
     out[t * n + i] = s;
 }
 
+// Each warp sees the same six indices. Skip inactive tokens before reading the accumulator.
+// A block owns one output stripe, so even repeated tokens within a launch need no atomics.
+__global__ void k_accumulate_routes(const float4* rows, const int32_t* map, const float* w, int width,
+                                    int first, int count, float4* out) {
+    const int t = blockIdx.y, col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= width) return;
+    const int offset = t * width + col;
+    float4 v{};
+    bool live = false;
+    #pragma unroll
+    for (int j = 0; j < 6; ++j) {
+        const int id = t * 6 + j;
+        const unsigned r = (unsigned) (map[id] - first);
+        if (r >= (unsigned) count) continue;
+        if (!live) v = out[offset];
+        live = true;
+        const float4 a = rows[r * width + col];
+        const float b = w[id];
+        v.x += a.x * b;
+        v.y += a.y * b;
+        v.z += a.z * b;
+        v.w += a.w * b;
+    }
+    if (live) out[offset] = v;
+}
+
 __global__ void k_gather_f32_to_f16(const float* __restrict__ x, const int32_t* __restrict__ tok,
                                     uint16_t* __restrict__ dst, int64_t total, int n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -105,6 +131,13 @@ __global__ void k_swiglu_interleaved_clamped_f16(const float* __restrict__ gu, u
 }
 
 }  // namespace
+
+void accumulate_routes(const float* rows, const int32_t* map, const float* w, int tokens, int n, int first, int count,
+                       float* out, void* stream) {
+    if (!count || !tokens) return;
+    k_accumulate_routes<<<dim3((n / 4 + 255) / 256, tokens), 256, 0, (cudaStream_t) stream>>>(
+        (const float4*) rows, map, w, n / 4, first, count, (float4*) out);
+}
 
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tokens, int n_rows, int n, float* out,
                          void* stream, const float* extra) {

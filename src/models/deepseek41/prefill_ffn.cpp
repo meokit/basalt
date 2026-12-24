@@ -86,7 +86,15 @@ bool PrefillFfnImpl::init(std::string& err) {
                            (!has_stq_ || dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t)))));
     const size_t gu_bytes = R * 2 * ff * 4;
     ok = ok && dev(gu_, gu_bytes);
-    ok = ok && dev(ident_, E * 4) && dev(rows_, E * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
+    const auto dims = m_.prompt_dims();
+    compact_ = prefillp::compact_output(dims, cap_);
+    const size_t output_rows = compact_ ? prefillp::compact_rows(dims, cap_) : E;
+    const size_t loan = cap_ == prefillp::kMaxChunk ? prefillp::kAttentionLoan : prefillp::kPartialLoan;
+    if (compact_ && cap_ >= prefillp::kGroupRows && output_rows * n * sizeof(float) < loan) {
+        err = "deepseek41: expert workspace too small for attention";
+        return false;
+    }
+    ok = ok && dev(ident_, E * 4) && dev(rows_, output_rows * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
          dev(bnd_all_, bnd_cap * 4);
     if (has_stq_) {
         stq_v8_plan_words_ = (12 * (size_t) g_.n_expert + 16) & ~size_t(1);   // 8-byte aligned per buf
@@ -252,7 +260,7 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
         stop_prefetch();
         ahead_ = false;
         ahead_primed_ = true;
-        if (!has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
+        if (!compact_ && !has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
             ahead_ = start_ahead();
             if (ahead_) {
                 const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
@@ -335,7 +343,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (il == tier_lo_ && !ahead_primed_) {   // this card's first layer of the chunk: the read-ahead starts over
         stop_prefetch();
         ahead_ = false;
-        if (tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
+        if (!compact_ && tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
     }
     ahead_primed_ = false;
     const cudaEvent_t input_ready = staged ? ids_ev_in_ : nullptr;
@@ -353,8 +361,25 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     for (int e = 0; e < g_.n_expert; ++e)
         if (!by[(size_t) e].empty()) used.push_back(e);
     Share share;
+    const bool compact = compact_ && T * K > max_rows_;
+    share.compact = compact;
     if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err, input_ready)) return false;
 
+    // Remote writes occupy a prefix that stays live until join. A peer that cannot
+    // reduce returns raw rows instead. Keep their exact extent in either case.
+    const int remote = compact ? (int) (share.cpu_at + share.cpu.pair.size()) : 0;
+    if (compact && remote > T + std::min<int>(g_.n_expert, prefillp::kShareRows)) {
+        err = "deepseek41: remote output exceeded the grouped prefill capacity";
+        return false;
+    }
+    float* const down_rows = rows_ + (size_t) remote * g_.n_embd;
+    if (compact) {
+        int at = remote;
+        for (int e : used)
+            for (int p : by[e]) map_h[p] = at++;
+        if (!stage_ok(cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st), err) ||
+            !stage_ok(cudaMemsetAsync(out, 0, (size_t) T * g_.n_embd * 4, st), err)) return false;
+    }
     const bool zero_copy = direct_weights(el, g_);
     const bool early = il == early_layer_;
     early_layer_ = -1;
@@ -366,7 +391,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     const size_t stride = staged_stride(el);
     if (!used.empty()) mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
 
-    // the main card's rows first, in launch order; the second card's and the CPU's blocks after them
+    // pos counts only local routes, in launch order.
     int64_t pos = 0;
     size_t bnd_off = 0;
     for (size_t b0 = 0; b0 < used.size();) {
@@ -451,7 +476,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         bnd_h[0] = 0;
         for (int q = 0; q < nb; ++q) {
             for (int32_t p : by[(size_t) used[b0 + (size_t) q]]) {
-                map_h[(size_t) p] = (int32_t) (pos + tok_n);
+                if (!compact) map_h[(size_t) p] = (int32_t) (pos + tok_n);
                 tok_h[tok_n++] = p / K;
             }
             bnd_h[q + 1] = tok_n;
@@ -498,12 +523,13 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         d.n = nb;
         d.xq = xq2_;
         d.bounds = bnd_d;
-        d.ids = ident_ + pos;
+        d.ids = compact ? ident_ : ident_ + pos;
         d.total_rows = rows;
         d.max_rows = max_rows;
-        d.dst = rows_;
+        d.dst = down_rows;
         d.ld_dst = g_.n_embd;
         ctx_.run(d, st);
+        if (compact) accumulate_routes(down_rows, map_, w, T, g_.n_embd, remote + (int) pos, (int) rows, out, st);
         if (!stage_ok(cudaEventRecord(B.done, st), err)) return false;
         b0 += (size_t) nb;
         pos += rows;
@@ -511,6 +537,14 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     // The other card reuses the pinned staging once these copies finish.
     if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1 && !stage_ok(cudaStreamSynchronize(copy_), err)) return false;
     if (!finish_share(share, stream, err)) return false;
+    if (compact) {
+        if (remote) {
+            accumulate_routes(rows_, map_, w, T, g_.n_embd, 0, remote, out, st);
+            if (share.peer_acc) kernels::add_inplace(out, share.peer_acc, T * g_.n_embd, st);
+        }
+        if (!stage_ok(cudaEventRecord(h_done_[buf], st), err)) return false;
+        return stage_next(il, err);
+    }
     if (!stage_ok(cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st), err) ||
         !stage_ok(cudaEventRecord(h_done_[buf], st), err)) return false;
     weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st, share.peer_acc);

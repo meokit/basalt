@@ -130,7 +130,7 @@ public:
             cd.ffn = make_prefill_ffn(m_, *op_[c], cap_, err, nc_ > 1 ? c : 0);
             if (!cd.ffn) return false;
             if (!op_[c]->expert_tier(err)) return false;   // the FFN has it open by now
-            cd.batch_open = op_[c]->open_batch(cap_, err);
+            cd.batch_open = op_[c]->open_batch(cap_, err, cd.ffn->attention_loan());
             if (!cd.batch_open) return false;
             auto buf = [&](auto*& p, size_t count) {
                 void* v = nullptr;
@@ -144,16 +144,23 @@ public:
             // - attn dies at attention hc_post before moe is written by routed FFN.
             // - cur holds only the first attention input, consumed before the shared FFN writes sh.
             // - normed dies after shared+routed FFN read it, before sum = moe + sh is written (add keeps 3 disjoint pointers).
-            bool ok = buf(cd.x, C * 4 * n) && buf(cd.kv_dev, C * 5 * n) && buf(cd.cur, C * n) && buf(cd.normed, C * n) &&
+            // A paired group updates HC in place. Process Engram projections in
+            // stripes so the same one-vector buffer holds their 5-wide output.
+            const bool paired = cd.ffn->attention_loan() && cap_ == prefillp::kMaxChunk;
+            bool ok = buf(cd.x, C * 4 * n) && buf(cd.kv_dev, C * (paired ? 1 : 5) * n) &&
+                      (paired || buf(cd.cur, C * n)) && buf(cd.normed, C * n) &&
                       buf(cd.coef_a, C * kHcCoef) && buf(cd.coef_f[0], C * kHcCoef) && buf(cd.coef_f[1], C * kHcCoef) &&
                       buf(cd.hc_ws, hc_mixes_workspace_floats(cap_)) && buf(cd.rlogits, C * (size_t) g_.n_expert) &&
                       buf(cd.rw, C * 8) && buf(cd.ids, C * 8) &&
                       buf(cd.q8, q8) && buf(cd.rows_all, C * (cols ? cols : 1));
             if (ok) {
-                cd.x2 = cd.kv_dev;
-                cd.attn = cd.kv_dev + C * 4 * n;
+                cd.x2 = paired ? cd.x : cd.kv_dev;
+                cd.attn = paired ? cd.kv_dev : cd.kv_dev + C * 4 * n;
                 cd.moe = cd.attn;
-                cd.sh = cd.cur;
+                // A paired read uses attn before the first attention projection and
+                // writes the shared output into expert scratch only after peer join.
+                if (paired) cd.cur = cd.attn;
+                cd.sh = paired ? static_cast<float*>(cd.ffn->attention_loan()) : cd.cur;
                 cd.sum = cd.normed;
             }
             if (!ok || cudaStreamCreateWithFlags(&cd.stage_st, cudaStreamNonBlocking) != cudaSuccess ||
@@ -801,16 +808,22 @@ private:
                 const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
                 if (!kvw || !gw) return fail("layer " + std::to_string(il) + " has no Engram tensors");
                 const int in = n_cols * 256;
-                if (!(cd.ffn && cd.ffn->dense_rows(kvw->ptr, kvw->type, (int) (5 * n), in, cd.rows_all, T, cd.kv_dev, st)))
-                for (int t0 = 0; t0 < T; t0 += 8) {
-                    const int nc = std::min(8, T - t0);
-                    dense_f32(*kvw, cd.rows_all + (size_t) t0 * in, cd.q8, cd.kv_dev + (size_t) t0 * 5 * n, in,
-                                             (int) (5 * n), nc, st);
+                const int stripe = cd.x == cd.x2 ? 3072 : T;
+                for (int t = 0; t < T; t += stripe) {
+                    const int count = std::min(stripe, T - t);
+                    float* input = cd.rows_all + (size_t) t * in;
+                    if (!(cd.ffn && cd.ffn->dense_rows(kvw->ptr, kvw->type, (int) (5 * n), in, input, count, cd.kv_dev, st))) {
+                        for (int t0 = 0; t0 < count; t0 += 8) {
+                            const int nc = std::min(8, count - t0);
+                            dense_f32(*kvw, input + (size_t) t0 * in, cd.q8, cd.kv_dev + (size_t) t0 * 5 * n, in,
+                                      (int) (5 * n), nc, st);
+                        }
+                    }
+                    op_[card]->adapt_chunk(il, At::Engram, input, cd.kv_dev, count, st);
+                    EngramArgs ea;
+                    ea.n_embd = (int) n;
+                    engram_apply(cd.kv_dev, (const float*) gw->ptr, nullptr, count, ea, cd.x + (size_t) t * 4 * n, st);
                 }
-                op_[card]->adapt_chunk(il, At::Engram, cd.rows_all, cd.kv_dev, T, st);
-                EngramArgs ea;
-                ea.n_embd = (int) n;
-                engram_apply(cd.kv_dev, (const float*) gw->ptr, nullptr, T, ea, cd.x, st);
                 DS_CUDA(cudaEventRecord(cd.stage_free, st));   // rows_all is free once this layer's use runs
                 held[card] = false;
                 if (!stage_ahead(il)) return false;
@@ -859,8 +872,9 @@ private:
                 }
                 if (cd.ffn) {
                     if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, err)) return fail(err);
-                    if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
+                    if (cd.x != cd.x2 && !cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
                     if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
+                    if (cd.x == cd.x2 && !cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
                 } else {
                     if (!op_[card]->routed_experts_batch(il, pos0 + r1, Tf, nx, cd.ids, cd.rw, K, cd.moe, (int) n, st, err)) return fail(err);
                     if (!op_[card]->shared_expert_batch(il, pos0 + r1, Tf, nx, cd.sh, (int) n, st, err)) return fail(err);
