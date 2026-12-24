@@ -63,3 +63,21 @@ inline Reply call(int fd, Request &r) {
   return out;
 }
 } // namespace halo
+
+namespace halo {
+constexpr int batch_max = 32, pairs_max = batch_max * top;
+constexpr uint32_t batch_fp = 0x42460000, batch_q8 = 0x42510000;
+inline bool batched(uint32_t mode) {
+  return (mode & ~255u) == batch_fp || (mode & ~255u) == batch_q8;
+}
+struct BatchReply {
+  uint64_t tag = magic, seq = 0;
+  uint32_t misses = 0, count = 0;
+  Row rows[pairs_max];
+  static size_t bytes(size_t n) {
+    check(n > 0 && n <= pairs_max, "response count");
+    return 24 + n * sizeof(Row);
+  }
+};
+static_assert(sizeof(BatchReply) == 24 + pairs_max * sizeof(Row));
+} // namespace halo

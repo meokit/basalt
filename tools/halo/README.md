@@ -55,13 +55,48 @@ both runs. The pack stays on the CUDA host.
    The output includes server TG timings and end-to-end throughput.
    Restart the worker after the engine disconnects.
 
-The host sends file-tier misses before local scheduling, receives the first
-response at the host join and processes any additional token rows in order.
+The host submits file-tier misses before local scheduling and gathers
+the results at the host join. The original serial mode processes each
+additional token row in order. Use the modes below for multi-row windows.
 The separate-row mode returns one unweighted vector per requested expert.
 The original CUDA sum applies the routing weights exactly once. A failed
 exchange fails the request; restart the engine and worker to resynchronize.
 No large-chunk prompt processing path is redirected. The prompt tail can
 use decode windows and thus invoke Halo.
+
+## Batch modes
+
+Set `BASALT_HALO` on the CUDA server. Rebuild both endpoints before using
+the new request types. The worker selects the path from each request.
+
+| Value | Host request | Worker math |
+|---|---|---|
+| unset or 0 | local engine | no remote work |
+| 1 | one token per transfer | original FP32 |
+| batch | up to 32 active tokens per transfer | batched FP32 |
+| q8 | up to 32 active tokens per transfer | Q8_1 MMVQ |
+
+The batch frame contains only tokens with remote work. Each token names
+1–6 experts. The response is one contiguous collection of unweighted
+rows in token-major order. Reserve at least as many worker slots as
+active pairs (192 covers the largest frame). Each pair reads its own
+weight blocks, even when another token routes to the same expert.
+
+Q8_1 quantizes the normalized activation and the SwiGLU intermediate in
+32-value groups inside the worker. Wire activations and outputs remain
+FP32. This mode changes numerical results. It uses the six GGML dot
+products in vecdot.hpp and a Wave32 MMVQ loop adapted for discontiguous
+weights. It does not require hipBLAS. See the embedded MIT license.
+
+For a controlled comparison set `HALO_SESSIONS=3` on the worker to reuse
+the loaded expert cache across three sequential host connections. This
+counts stream opens, including a checker connection. Default is one.
+After a transport error restart both endpoints.
+
+For a standalone test start `./halo-worker 192` then run
+`BASALT_HALO_CHECK_BATCH=1 ./halo-check /path/to/flash1214.basalt`.
+The checker compares the FP32 rows exactly, reports Q8_1 relative L2
+error, then times serial and batched calls with 1, 4 and 8 tokens.
 
 ## Interface
 

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <vector>
@@ -92,12 +93,120 @@ struct Pack {
     return result;
   }
 };
+static void check_batch(int fd, uint64_t model) {
+  using Clock = std::chrono::steady_clock;
+  std::vector<Request> a(batch_max);
+  std::vector<Row> serial(pairs_max);
+  auto b = std::make_unique<BatchReply>();
+  std::mt19937 rng(2981);
+  std::normal_distribution<float> gen;
+  uint64_t seq = 0;
+  int nt = 0, np = 0;
+  auto init = [&](int layer, int n) {
+    np = 0;
+    nt = n;
+    for (int i = 0; i < nt; i++) {
+      auto &r = a[i];
+      r.layer = layer;
+      r.model = model;
+      r.clamp = layer % 2 ? 0.25f : 0.f;
+      r.count = 1 + (i + 2) % top;
+      np += r.count;
+      for (int j = 0; j < r.count; j++) {
+        r.ids[j] = (layer * 7 + i * 2 + j) % experts;
+        r.weights[j] = 1;
+      }
+      for (auto &v : r.x)
+        v = gen(rng);
+    }
+  };
+  auto run = [&](uint32_t mode) {
+    if (!mode) {
+      int pos = 0;
+      for (int i = 0; i < nt; i++) {
+        auto &r = a[i];
+        r.seq = ++seq;
+        r.reserved = separate;
+        auto reply = call(fd, r);
+        serial[pos++] = reply.y;
+        if (r.count > 1)
+          check(transfer(fd, &serial[pos], (r.count - 1) * sizeof(Row), false),
+                "missing rows");
+        pos += r.count - 1;
+      }
+      return;
+    }
+    ++seq;
+    for (int i = 0; i < nt; i++) {
+      a[i].reserved = mode | nt;
+      a[i].seq = seq;
+    }
+    transfer(fd, a.data(), sizeof(Request) * nt, true);
+    check(transfer(fd, b.get(), BatchReply::bytes(np), false) &&
+              b->tag == magic && b->seq == seq && b->count == unsigned(np),
+          "batch reply");
+  };
+  double worst = 0, err = 0, norm = 0;
+  int num = 0;
+  for (int l = 0; l < layers; l++) {
+    init(l, l == 39 ? batch_max : l % 8 + 1);
+    run(0);
+    run(batch_fp);
+    for (int i = 0; i < np; i++)
+      check(serial[i] == b->rows[i], "FP32 batch mismatch");
+    run(batch_q8);
+    for (int i = 0; i < np; i++) {
+      double e = 0, d = 0;
+      for (int j = 0; j < dim; j++) {
+        double x = serial[i][j], v = x - b->rows[i][j];
+        e += v * v;
+        d += x * x;
+      }
+      check(std::isfinite(e) && d > 0, "nonfinite or empty output");
+      worst = std::max(worst, sqrt(e / d));
+      err += e;
+      norm += d;
+      num++;
+    }
+  }
+  printf("FP32 parity %d rows, Q8_1 relL2 %.7g worst %.7g\n", num,
+         sqrt(err / norm), worst);
+  fflush(stdout);
+  check(sqrt(err / norm) < 0.05 && worst < 0.2, "Q8 error outlier");
+  for (int n : {1, 4, 8}) {
+    init(25, n);
+    for (auto mode : {0u, batch_fp, batch_q8}) {
+      std::vector<double> t;
+      for (int i = 0; i < 55; i++) {
+        auto start = Clock::now();
+        run(mode);
+        if (i >= 5)
+          t.push_back(
+              std::chrono::duration<double, std::micro>(Clock::now() - start)
+                  .count());
+      }
+      std::sort(t.begin(), t.end());
+      printf("tokens=%d pairs=%d %s p50_us=%.1f p95_us=%.1f\n", n, np,
+             !mode              ? "serial"
+             : mode == batch_fp ? "fp32"
+                                : "q8",
+             t[24], t[47]);
+      fflush(stdout);
+    }
+  }
+}
 int main(int argc, char **argv) try {
   check(argc == 2, "usage: halo-check PACK.basalt");
   Pack pack(argv[1]);
   auto ctx = ggml_init({1024 * 1024, nullptr, true});
   check(ctx, "ggml_init");
   int fd = open_stream();
+  if (std::getenv("BASALT_HALO_CHECK_BATCH")) {
+    check_batch(fd, pack.data.digest[0]);
+    close(fd);
+    ggml_free(ctx);
+    return 0;
+  }
   std::mt19937 rng(1234);
   std::normal_distribution<float> gaussian;
   Request r;

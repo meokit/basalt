@@ -1,7 +1,8 @@
-#include "kernel.hpp"
+#include "mmvq.hpp"
 #include <algorithm>
 #include <fstream>
 #include <list>
+#include <memory>
 #include <sys/stat.h>
 #include <vector>
 using namespace halo;
@@ -21,6 +22,8 @@ struct Slot {
   Byte *gpu = nullptr;
 };
 struct Worker {
+  Inputs host{}, *device = nullptr;
+  block_q8_1 *quant = nullptr;
   Layer table[layers]{};
   int fd = -1;
   uint64_t model = 0, capacity = 0, allocated = 0;
@@ -59,8 +62,10 @@ struct Worker {
     ck(hipGetDeviceProperties(&prop, 0));
     check(prop.warpSize == 32, "wave32 required");
     ck(hipMalloc(&x, sizeof(Row)));
-    ck(hipMalloc(&hidden, top * ff * sizeof(float)));
-    ck(hipMalloc(&y, top * sizeof(Row)));
+    ck(hipMalloc(&hidden, pairs_max * ff * sizeof(float)));
+    ck(hipMalloc(&device, sizeof(Inputs)));
+    ck(hipMalloc(&quant, pairs_max * ff / 32 * sizeof(block_q8_1)));
+    ck(hipMalloc(&y, pairs_max * sizeof(Row)));
     fprintf(stderr, "ready %s slots=%zu max_bytes=%lu\n", prop.gcnArchName,
             cache.size(), capacity * cache.size());
   }
@@ -68,6 +73,8 @@ struct Worker {
     for (auto &s : cache)
       if (s.data)
         (void)hipHostFree(s.data);
+    (void)hipFree(device);
+    (void)hipFree(quant);
     (void)hipFree(x);
     (void)hipFree(hidden);
     (void)hipFree(y);
@@ -114,6 +121,58 @@ struct Worker {
     victim->key = key;
     location[key] = index;
     return victim->gpu;
+  }
+  template <bool Q> void batch(const Request *req, int n, BatchReply &out) {
+    const auto &first = req[0];
+    const auto &l = table[first.layer];
+    int off = 2 * blocks * block(l.gu);
+    int pairs = 0;
+    for (int t = 0; t < n; t++) {
+      const auto &r = req[t];
+      check(r.tag == magic && r.model == model && r.seq == first.seq &&
+                r.layer == first.layer && r.reserved == first.reserved &&
+                r.count >= 1 && r.count <= top && r.clamp == first.clamp &&
+                std::isfinite(r.clamp) && r.clamp >= 0,
+            "invalid batch");
+      host.x[t] = r.x;
+      for (int e = 0; e < r.count; e++) {
+        check(r.weights[e] == 1.f, "batch requires unweighted rows");
+        check(size_t(pairs) < cache.size(), "cache smaller than active batch");
+        host.pairs[pairs++] = {load(r.layer, r.ids[e], out.misses), t};
+      }
+    }
+    ck(hipMemcpy(device, &host, offsetof(Inputs, x) + n * sizeof(Row),
+                 hipMemcpyHostToDevice));
+    if constexpr (Q)
+      quantize<<<n * dim / 128, 128>>>(
+          reinterpret_cast<const float *>(device->x), quant);
+#define GU(t)                                                                  \
+  case t:                                                                      \
+    batch_gu<t, Q>                                                             \
+        <<<dim3(ff / 4, pairs), 128>>>(device, quant, first.clamp, hidden);    \
+    break;
+    switch (l.gu) {
+      GU(16) GU(19) GU(22) default : throw std::runtime_error("gate format");
+    }
+#undef GU
+    ck(hipGetLastError());
+    if constexpr (Q)
+      quantize<<<pairs * ff / 128, 128>>>(hidden, quant);
+#define DOWN(t)                                                                \
+  case t:                                                                      \
+    batch_down<t, Q>                                                           \
+        <<<dim3(dim / 4, pairs), 128>>>(device, off, hidden, quant, y);        \
+    break;
+    switch (l.d) {
+      DOWN(10)
+      DOWN(16)
+      DOWN(17) DOWN(18) DOWN(22) default
+          : throw std::runtime_error("down format");
+    }
+#undef DOWN
+    ck(hipGetLastError());
+    out.count = pairs;
+    ck(hipMemcpy(out.rows, y, pairs * sizeof(Row), hipMemcpyDeviceToHost));
   }
   void run(const Request &r, Reply &out, Row *rows) {
     check(r.tag == magic && r.model == model && r.layer >= 0 &&
@@ -180,23 +239,54 @@ int main(int argc, char **argv) try {
     check(list.eof(), "bad preload list");
     fprintf(stderr, "preloaded %u experts\n", misses);
   }
-  int fd = open_stream();
-  Request r;
-  uint64_t calls = 0, misses = 0;
-  while (transfer(fd, &r, sizeof(r), false)) {
-    Reply out;
-    Row rows[top];
-    w.run(r, out, rows);
-    out.y = rows[0];
-    transfer(fd, &out, sizeof(out), true);
-    if (r.reserved == separate && r.count > 1)
-      transfer(fd, rows + 1, (r.count - 1) * sizeof(Row), true);
-    calls++;
-    misses += out.misses;
-    if (calls % 256 == 0)
-      fprintf(stderr, "calls=%lu misses=%lu\n", calls, misses);
+  int sessions = 1;
+  if (const char *value = std::getenv("HALO_SESSIONS"))
+    sessions = std::stoi(value);
+  check(sessions >= 1 && sessions <= 64, "HALO_SESSIONS outside 1..64");
+  for (int session = 0; session < sessions; session++) {
+    int fd = open_stream();
+    fprintf(stderr, "listening session=%d\n", session + 1);
+    auto req = std::make_unique<Request[]>(batch_max);
+    auto reply = std::make_unique<BatchReply>();
+    Request &r = req[0];
+    uint64_t calls = 0, misses = 0;
+    while (transfer(fd, &r, sizeof(r), false)) {
+      if (batched(r.reserved)) {
+        int n = r.reserved & 255;
+        check(n >= 1 && n <= batch_max && r.layer >= 0 && r.layer < layers,
+              "batch bounds");
+        if (n > 1)
+          check(transfer(fd, req.get() + 1, (n - 1) * sizeof(Request), false),
+                "incomplete batch");
+        reply->seq = r.seq;
+        reply->misses = 0;
+        if ((r.reserved & ~255u) == batch_q8)
+          w.batch<true>(req.get(), n, *reply);
+        else
+          w.batch<false>(req.get(), n, *reply);
+        transfer(fd, reply.get(), BatchReply::bytes(reply->count), true);
+        misses += reply->misses;
+        calls++;
+        if (calls % 256 == 0)
+          fprintf(stderr, "batch calls=%lu misses=%lu\n", calls, misses);
+        continue;
+      }
+      Reply out;
+      Row rows[top];
+      w.run(r, out, rows);
+      out.y = rows[0];
+      transfer(fd, &out, sizeof(out), true);
+      if (r.reserved == separate && r.count > 1)
+        transfer(fd, rows + 1, (r.count - 1) * sizeof(Row), true);
+      calls++;
+      misses += out.misses;
+      if (calls % 256 == 0)
+        fprintf(stderr, "calls=%lu misses=%lu\n", calls, misses);
+    }
+    close(fd);
+    fprintf(stderr, "session=%d calls=%lu misses=%lu\n", session + 1, calls,
+            misses);
   }
-  close(fd);
   return 0;
 } catch (const std::exception &e) {
   fprintf(stderr, "halo: %s\n", e.what());

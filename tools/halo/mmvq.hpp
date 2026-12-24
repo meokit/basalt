@@ -1,0 +1,102 @@
+#pragma once
+#include "kernel.hpp"
+
+// Wave-level MoE MMVQ and Q8_1 quantization adapted from llama.cpp
+// ggml-cuda/{mmvq,quantize}.cu at the revision and MIT license in vecdot.hpp.
+namespace halo {
+struct Pair {
+  const Byte *weight;
+  int token;
+};
+struct Inputs {
+  Pair pairs[pairs_max];
+  Row x[batch_max];
+};
+__global__ void quantize(const float *x, block_q8_1 *out) {
+  int i = blockIdx.x * 128 + threadIdx.x;
+  float v = x[i], m = fabsf(v), s = v;
+  for (int j = 16; j; j >>= 1) {
+    m = fmaxf(m, __shfl_xor(m, j, 32));
+    s += __shfl_xor(s, j, 32);
+  }
+  float d = m / 127.f;
+  auto &b = out[i / 32];
+  b.qs[i % 32] = m == 0 ? 0 : int8_t(roundf(v / d));
+  if (i % 32 == 0)
+    b.ds = make_half2(d, s);
+}
+template <int T, int N>
+__device__ inline float qdot(const Byte *p, const block_q8_1 *x, int lane) {
+  constexpr int qi = T == 10   ? QI2_K
+                     : T == 16 ? QI2_XXS
+                     : T == 17 ? QI2_XS
+                     : T == 18 ? QI3_XXS
+                     : T == 19 ? QI1_S
+                               : QI2_S;
+  constexpr int vdr = T == 10 || T == 19 ? 1 : 2;
+  constexpr int width = qi / vdr;
+  static_assert(32 % width == 0);
+  int slice = vdr * (lane % width);
+  float sum = 0;
+  for (int b = lane / width; b < N / 256; b += 32 / width) {
+    const auto *y = x + b * 8;
+    if constexpr (T == 10)
+      sum += vec_dot_q2_K_q8_1(p, y, b, slice);
+    if constexpr (T == 16)
+      sum += vec_dot_iq2_xxs_q8_1(p, y, b, slice);
+    if constexpr (T == 17)
+      sum += vec_dot_iq2_xs_q8_1(p, y, b, slice);
+    if constexpr (T == 18)
+      sum += vec_dot_iq3_xxs_q8_1(p, y, b, slice);
+    if constexpr (T == 19)
+      sum += vec_dot_iq1_s_q8_1(p, y, b, slice);
+    if constexpr (T == 22)
+      sum += vec_dot_iq2_s_q8_1(p, y, b, slice);
+  }
+  for (int j = 16; j; j >>= 1)
+    sum += __shfl_down(sum, j, 32);
+  return sum;
+}
+// One wave per output row. Compact token/expert pairs allow different
+// route counts per token and noncontiguous, independently cached weights.
+template <int T, bool Q>
+__global__ void batch_gu(const Inputs *in, const block_q8_1 *q, float limit,
+                         float *hidden) {
+  int i = blockIdx.y, r = blockIdx.x * 4 + threadIdx.x / 32,
+      lane = threadIdx.x % 32;
+  Pair a = in->pairs[i];
+  const Byte *g = a.weight + r * (dim / 256) * block(T);
+  const Byte *u = g + blocks * block(T);
+  float vg, vu;
+  if constexpr (Q) {
+    auto x = q + a.token * (dim / 32);
+    vg = qdot<T, dim>(g, x, lane);
+    vu = qdot<T, dim>(u, x, lane);
+  } else {
+    auto x = reinterpret_cast<const float *>(in->x) + a.token * dim;
+    vg = dot<T, dim>(g, x, lane);
+    vu = dot<T, dim>(u, x, lane);
+  }
+  if (!lane) {
+    if (limit > 0) {
+      vg = fminf(vg, limit);
+      vu = fminf(limit, fmaxf(-limit, vu));
+    }
+    hidden[i * ff + r] = vg / (1.f + expf(-vg)) * vu;
+  }
+}
+template <int T, bool Q>
+__global__ void batch_down(const Inputs *in, int off, const float *hidden,
+                           const block_q8_1 *q, float *out) {
+  int i = blockIdx.y, r = blockIdx.x * 4 + threadIdx.x / 32,
+      lane = threadIdx.x % 32;
+  auto w = in->pairs[i].weight + off + r * (ff / 256) * block(T);
+  float v;
+  if constexpr (Q)
+    v = qdot<T, ff>(w, q + i * (ff / 32), lane);
+  else
+    v = dot<T, ff>(w, hidden + i * ff, lane);
+  if (!lane)
+    out[i * dim + r] = v;
+}
+} // namespace halo

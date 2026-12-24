@@ -3,6 +3,7 @@
 #define GGML_COMMON_DECL_HIP
 #define GGML_COMMON_IMPL_HIP
 #include "ggml-common.h"
+#include "vecdot.hpp"
 #include "wire.hpp"
 
 namespace halo {
