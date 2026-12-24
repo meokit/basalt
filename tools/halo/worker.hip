@@ -126,7 +126,7 @@ struct Worker {
     const auto &first = req[0];
     const auto &l = table[first.layer];
     int off = 2 * blocks * block(l.gu);
-    int pairs = 0, tiles = 0;
+    int pairs = 0, tiles = 0, widest = 0;
     const bool group = Q && n > 1 && (first.reserved & ~255u) == batch_mmq;
     uint8_t index[experts]{};
 
@@ -153,6 +153,7 @@ struct Worker {
                                           : load(r.layer, id, out.misses),
                                t};
           tile.pair[tile.count++] = pairs++;
+          widest = std::max(widest, int(tile.count));
         } else
           host.pairs[pairs++] = {load(r.layer, id, out.misses), t};
       }
@@ -165,9 +166,12 @@ struct Worker {
           reinterpret_cast<const float *>(device->x), quant);
 #define GU(t)                                                                  \
   case t:                                                                      \
-    if (reuse)                                                                 \
-      grouped<t, true><<<dim3(ff / 4, tiles), 128>>>(device, quant, 0,         \
-                                                     first.clamp, hidden);     \
+    if (reuse && widest <= 4)                                                  \
+      grouped<t, true, true><<<dim3(ff / 4, tiles), 128>>>(                    \
+          device, quant, 0, first.clamp, hidden);                              \
+    else if (reuse)                                                            \
+      grouped<t, true, false><<<dim3(ff / 4, tiles), 128>>>(                   \
+          device, quant, 0, first.clamp, hidden);                              \
     else                                                                       \
       batch_gu<t, Q>                                                           \
           <<<dim3(ff / 4, pairs), 128>>>(device, quant, first.clamp, hidden);  \
@@ -181,8 +185,11 @@ struct Worker {
       quantize<<<pairs * ff / 128, 128>>>(hidden, quant);
 #define DOWN(t)                                                                \
   case t:                                                                      \
-    if (reuse)                                                                 \
-      grouped<t, false>                                                        \
+    if (reuse && widest <= 4)                                                  \
+      grouped<t, false, true>                                                  \
+          <<<dim3(dim / 4, tiles), 128>>>(device, quant, off, 0, y);           \
+    else if (reuse)                                                            \
+      grouped<t, false, false>                                                 \
           <<<dim3(dim / 4, tiles), 128>>>(device, quant, off, 0, y);           \
     else                                                                       \
       batch_down<t, Q>                                                         \

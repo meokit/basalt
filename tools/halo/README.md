@@ -85,8 +85,14 @@ by expert within a layer and a frame. Each wave processes one output row
 and accumulates up to eight token columns. It unpacks each weight fragment
 once per tile for Gate, Up and Down. Each token keeps its own activation
 and output. A nine-token group uses an eight-column tile and a singleton.
-Frames with no repeats fall back to MMVQ. This does not change the number
-of rows returned across USB4. Large prefill chunks still use the local path.
+The worker dispatches a smaller kernel when the widest group in a frame
+has at most four tokens. Groups of three use a three-column tile.
+Frames with no repeats fall back to MMVQ. The number of rows returned
+across USB4 stays the same. Large prefill chunks still use the local path.
+
+Both Q8_1 paths expand IQ2 and IQ3 sign bits with packed integer
+arithmetic on gfx1151. This relies on the nonzero magnitudes in the
+GGML IQ2_XXS, IQ2_XS, IQ2_S and IQ3_XXS grids.
 
 At disconnect the worker prints an expert multiplicity histogram per
 active token count. For multiplicity m, the entry counts groups of m
@@ -110,7 +116,9 @@ The checker compares FP32 paths exactly and reports Q8_1 relative L2
 error. It also compares grouped results against MMVQ element by element,
 including all-distinct and repeated routing. It alternates timed MMVQ
 and grouped requests at 1, 4, 8, 16 and 32 tokens with partially overlapping
-and highly shared expert sets. These timings include the USB4 round trip.
+(pattern 0) and highly shared (pattern 1) expert sets. Pattern 2 tests
+low overlap at five layers with four tokens and 18 routes to 15 experts.
+These timings include the USB4 round trip.
 
 ## Interface
 

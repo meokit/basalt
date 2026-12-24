@@ -43,12 +43,10 @@ struct Fragment {
           signs = unpack_ksigns(a >> 9);
         } else {
           grid = iq2s_grid[q[i] + 256 * ((q[64 + g] >> (2 * j)) & 3)];
-          signs = unsigned(q[32 + i]) * 0x01010101u;
+          signs = q[32 + i];
         }
-        int lo = __vcmpne4(signs & 0x08040201, 0);
-        int hi = __vcmpne4(signs & 0x80402010, 0);
-        v[2 * j] = __vsub4(int(grid) ^ lo, lo);
-        v[2 * j + 1] = __vsub4(int(grid >> 32) ^ hi, hi);
+        v[2 * j] = signed_grid4(unsigned(grid), signs);
+        v[2 * j + 1] = signed_grid4(unsigned(grid >> 32), signs >> 4);
       }
     }
   }
@@ -163,7 +161,7 @@ __device__ inline void tile_product(const Inputs *in, const Tile &tile,
       }
   }
 }
-template <int T, bool Gate>
+template <int T, bool Gate, bool Small>
 __global__ void grouped(const Inputs *in, const block_q8_1 *x, int off,
                         float limit, float *out) {
   const Tile &t = in->tiles[blockIdx.y];
@@ -171,7 +169,9 @@ __global__ void grouped(const Inputs *in, const block_q8_1 *x, int off,
     tile_product<T, Gate, 1>(in, t, x, off, limit, out);
   else if (t.count == 2)
     tile_product<T, Gate, 2>(in, t, x, off, limit, out);
-  else if (t.count <= 4)
+  else if (t.count == 3)
+    tile_product<T, Gate, 3>(in, t, x, off, limit, out);
+  else if (Small || t.count <= 4)
     tile_product<T, Gate, 4>(in, t, x, off, limit, out);
   else
     tile_product<T, Gate, 8>(in, t, x, off, limit, out);

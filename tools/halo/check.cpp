@@ -203,32 +203,48 @@ static void check_batch(int fd, uint64_t model) {
     parity();
   }
   printf("MMQ rows match Q8 MMVQ, including repeated and distinct experts\n");
+  auto measure = [&](int layer, int n, int pattern) {
+    parity();
+    printf("layer=%d ", layer);
+
+    std::vector<double> t[2];
+    for (int i = 0; i < 27; i++)
+      for (int k = 0; k < 2; k++) {
+        int m = k ^ (i % 2);
+        auto start = Clock::now();
+        run(m ? batch_mmq : batch_q8);
+        if (i >= 2)
+          t[m].push_back(
+              std::chrono::duration<double, std::micro>(Clock::now() - start)
+                  .count());
+      }
+    for (auto &v : t)
+      std::sort(v.begin(), v.end());
+    printf("tokens=%d pairs=%d pattern=%d p50_us mmvq=%.1f mmq=%.1f\n", n, np,
+           pattern, t[0][12], t[1][12]);
+    fflush(stdout);
+  };
+  // Low overlap: 18 routes, one double and one triple, 15 distinct experts.
+  for (int layer : {1, 10, 20, 25, 37}) {
+    init(layer, 4);
+    for (int i = 0; i < nt; i++) {
+      for (int j = 0; j < a[i].count; j++)
+        a[i].ids[j] = i * top + j;
+      if (i < 3)
+        a[i].ids[0] = 0;
+      if (i < 2)
+        a[i].ids[1] = 1;
+    }
+    measure(layer, 4, 2);
+  }
   for (int n : {1, 4, 8, 16, 32}) {
     init(25, n);
-    for (int pattern = 0; pattern < 2; pattern++) {
-      if (pattern)
-        for (int i = 0; i < nt; i++)
-          for (int j = 0; j < a[i].count; j++)
-            a[i].ids[j] = j;
-      if (n == 1 && pattern)
-        continue;
-      parity();
-      std::vector<double> t[2];
-      for (int i = 0; i < 27; i++)
-        for (int k = 0; k < 2; k++) {
-          int m = k ^ (i % 2);
-          auto start = Clock::now();
-          run(m ? batch_mmq : batch_q8);
-          if (i >= 2)
-            t[m].push_back(
-                std::chrono::duration<double, std::micro>(Clock::now() - start)
-                    .count());
-        }
-      for (auto &v : t)
-        std::sort(v.begin(), v.end());
-      printf("tokens=%d pairs=%d shared=%d p50_us mmvq=%.1f mmq=%.1f\n", n, np,
-             pattern, t[0][12], t[1][12]);
-      fflush(stdout);
+    measure(25, n, 0);
+    if (n > 1) {
+      for (int i = 0; i < nt; i++)
+        for (int j = 0; j < a[i].count; j++)
+          a[i].ids[j] = j;
+      measure(25, n, 1);
     }
   }
 }
