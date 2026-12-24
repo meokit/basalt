@@ -145,13 +145,28 @@ void ExpertTier::forget_use() {
     std::fill(ema_obs_.begin(), ema_obs_.end(), 0u);
 }
 
-bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
+bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err, bool* external) {
     drain_direct_pending();
     land(layer);
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     const uint64_t now = ++tick_;
     lk.k = k;
-    if (reads_.is_open() && !direct_vram_ssd_ && !read_misses(layer, ids, k, lk.reading, err)) return false;
+    // External rows are produced outside the tier. Mask them before submitting file reads.
+    int32_t local[kMaxK];
+    const int32_t* read_ids = ids;
+    if (external) {
+        for (int i = 0; i < k; ++i) {
+            const int e = ids[i];
+            external[i] = false;
+            if (e >= 0 && e < n_expert_ && !direct_vram_ssd_) {
+                const Source src = locate(layer, e);
+                external[i] = !src.dev && !src.peer && !src.pinned;
+            }
+            local[i] = external[i] ? -1 : e;
+        }
+        read_ids = local;
+    }
+    if (reads_.is_open() && !direct_vram_ssd_ && !read_misses(layer, read_ids, k, lk.reading, err)) return false;
     if (direct_vram_ssd_) std::fill(lk.reading, lk.reading + k, false);
     int n_main_hits = 0, n_peer_hits = 0;
     for (int i = 0; i < k; ++i) {
@@ -159,7 +174,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         lk.experts[i] = e;
         lk.again[i] = false;
         lk.fetched[i] = false;
-        lk.dropped[i] = e == -1 && route_tail_skip_ > 0;
+        lk.dropped[i] = (e == -1 && route_tail_skip_ > 0) || (external && external[i]);
         if (lk.dropped[i]) {
             lk.dev[i] = lk.peer[i] = lk.host[i] = nullptr;
             continue;

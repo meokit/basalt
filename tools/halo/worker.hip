@@ -16,13 +16,14 @@ struct Layer {
 struct Slot {
   std::list<int>::iterator order;
   int key = -1;
+  size_t bytes = 0;
   Byte *data = nullptr;
   Byte *gpu = nullptr;
 };
 struct Worker {
   Layer table[layers]{};
   int fd = -1;
-  uint64_t model = 0, capacity = 0;
+  uint64_t model = 0, capacity = 0, allocated = 0;
   std::array<int, layers * experts> location;
   std::list<int> lru;
   std::vector<Slot> cache;
@@ -59,7 +60,7 @@ struct Worker {
     check(prop.warpSize == 32, "wave32 required");
     ck(hipMalloc(&x, sizeof(Row)));
     ck(hipMalloc(&hidden, top * ff * sizeof(float)));
-    ck(hipMalloc(&y, sizeof(Row)));
+    ck(hipMalloc(&y, top * sizeof(Row)));
     fprintf(stderr, "ready %s slots=%zu max_bytes=%lu\n", prop.gcnArchName,
             cache.size(), capacity * cache.size());
   }
@@ -83,8 +84,17 @@ struct Worker {
     if (victim->key == key)
       return victim->gpu;
     ++misses;
-    if (!victim->data) {
-      ck(hipHostMalloc(&victim->data, capacity, hipHostMallocMapped));
+    size_t bytes = table[layer].size;
+    if (victim->bytes != bytes) {
+      if (victim->data) {
+        ck(hipHostFree(victim->data));
+        victim->data = nullptr;
+        allocated -= victim->bytes;
+      }
+      check(allocated + bytes <= (104ull << 30), "mapped pool exceeds 104 GiB");
+      ck(hipHostMalloc(&victim->data, bytes, hipHostMallocMapped));
+      victim->bytes = bytes;
+      allocated += bytes;
       void *mapped = nullptr;
       ck(hipHostGetDevicePointer(&mapped, victim->data, 0));
       victim->gpu = static_cast<Byte *>(mapped);
@@ -105,11 +115,14 @@ struct Worker {
     location[key] = index;
     return victim->gpu;
   }
-  void run(const Request &r, Reply &out) {
+  void run(const Request &r, Reply &out, Row *rows) {
     check(r.tag == magic && r.model == model && r.layer >= 0 &&
               r.layer < layers && r.count >= 1 && r.count <= top &&
               std::isfinite(r.clamp) && r.clamp >= 0,
           "bad request");
+    check(!r.reserved || r.reserved == separate, "unknown output mode");
+    int outputs = r.reserved ? r.count : 1;
+    out.reserved = r.reserved;
     Job job{};
     job.count = r.count;
     job.limit = r.clamp;
@@ -133,22 +146,23 @@ struct Worker {
     ck(hipGetLastError());
 #define DOWN(t)                                                                \
   case t:                                                                      \
-    down<t><<<dim / 4, 128>>>(job, off, hidden, y);                            \
+    down<t><<<dim3(dim / 4, outputs), 128>>>(job, off, hidden, y);             \
     break;
     switch (l.d) {
       DOWN(10)
-      DOWN(16) DOWN(17) DOWN(18) DOWN(22) default
-          : throw std::runtime_error("down format");
+      DOWN(16)
+      DOWN(17)
+      DOWN(18) DOWN(22) default : throw std::runtime_error("down format");
     }
 #undef DOWN
     ck(hipGetLastError());
-    ck(hipMemcpy(out.y.data(), y, sizeof(Row), hipMemcpyDeviceToHost));
+    ck(hipMemcpy(rows, y, outputs * sizeof(Row), hipMemcpyDeviceToHost));
   }
 };
 int main(int argc, char **argv) try {
   check(argc == 2 || argc == 3, "usage: halo-worker CACHE_SLOTS [PRELOAD]");
   int slots = std::stoi(argv[1]);
-  check(slots >= top && slots <= 8192, "cache slots outside 6..8192");
+  check(slots >= top && slots <= 10800, "cache slots outside 6..10800");
   Worker w(slots);
   if (argc == 3) {
     std::ifstream list(argv[2]);
@@ -158,6 +172,9 @@ int main(int argc, char **argv) try {
     while (list >> l) {
       check(bool(list >> e) && l >= 0 && l < layers, "preload layer");
       w.load(l, e, misses);
+      if (misses % 1000 == 0)
+        fprintf(stderr, "preload %u %.2f GiB\n", misses,
+                double(w.allocated) / (1ull << 30));
       check(misses <= unsigned(slots), "preload exceeds slots");
     }
     check(list.eof(), "bad preload list");
@@ -168,8 +185,12 @@ int main(int argc, char **argv) try {
   uint64_t calls = 0, misses = 0;
   while (transfer(fd, &r, sizeof(r), false)) {
     Reply out;
-    w.run(r, out);
+    Row rows[top];
+    w.run(r, out, rows);
+    out.y = rows[0];
     transfer(fd, &out, sizeof(out), true);
+    if (r.reserved == separate && r.count > 1)
+      transfer(fd, rows + 1, (r.count - 1) * sizeof(Row), true);
     calls++;
     misses += out.misses;
     if (calls % 256 == 0)

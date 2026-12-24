@@ -124,6 +124,26 @@ int main(int argc, char **argv) try {
       first = out.y;
     if (step == layers)
       check(first == out.y, "different output after reloading first expert");
+    // Decode needs each unweighted row in its original top-k position.
+    Request split = r;
+    split.reserved = separate;
+    split.seq = ++r.seq;
+    std::fill_n(split.weights, top, 1.f);
+    auto first_row = call(fd, split);
+    check(first_row.reserved == separate, "missing separate rows");
+    Row rows[top];
+    rows[0] = first_row.y;
+    if (r.count > 1)
+      check(transfer(fd, rows + 1, (r.count - 1) * sizeof(Row), false),
+            "missing row payload");
+    for (int e = 0; e < r.count; e++) {
+      Request one = r;
+      one.seq = ++r.seq;
+      one.count = 1;
+      one.ids[0] = r.ids[e];
+      one.weights[0] = 1;
+      check(call(fd, one).y == rows[e], "separate expert row mismatch");
+    }
     auto ref = pack.reference(r);
     double err = 0, den = 0;
     for (int j = 0; j < dim; j++) {

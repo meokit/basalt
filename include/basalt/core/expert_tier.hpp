@@ -321,7 +321,7 @@ public:
     /// Looks up `ids[0..k)` of `layer` and stamps them as used; `layer`'s queued copies land first. The file experts
     /// among them start reading into the RAM tier (`reading`). An id of -1 (route_tail_skip dropped it) is `dropped`: no
     /// source, no stamp, and fetch, promote and the CPU's share pass it by.
-    bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
+    bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err, bool* external = nullptr);
     /// The recency of `n` experts of a layer, for stamp_rows to give back.
     void stamps_of(int layer, const int32_t* experts, int n, uint64_t* out) const;
     /// After the layer's lookup of the window's experts `seen` (their recency before it: `before`): an expert's recency is

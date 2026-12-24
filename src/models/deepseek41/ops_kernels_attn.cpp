@@ -1,5 +1,7 @@
 // src/models/deepseek41/ops_kernels_attn.cpp - KernelOps attention: compressor arguments, attention rows and the tier check.
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include <cstdio>
+#include <cstdlib>
 
 namespace basalt::models::deepseek41 {
 
@@ -325,6 +327,30 @@ bool KernelOps::ensure_tier(std::string& err) {
         return false;
     }
     if (!t->open(r, h_rows_, *reads, err)) return false;
+#ifdef __linux__
+    // Optional one-time placement manifest for an external expert cache.
+    if (const char* path = std::getenv("BASALT_HALO_EXPORT"); path && *path) {
+        if (tier_lo_ || t->residency_table().size() != (size_t) g_.n_layers * g_.n_expert) {
+            err = "Halo export requires one whole-model tier";
+            return false;
+        }
+        std::FILE* manifest = std::fopen(path, "wx");
+        if (!manifest) {
+            err = "cannot create Halo placement manifest";
+            return false;
+        }
+        for (int l = 0; l < g_.n_layers; ++l)
+            for (int e = 0; e < g_.n_expert; ++e) {
+                const auto src = t->locate(l, e);
+                if (!src.dev && !src.peer && !src.pinned) std::fprintf(manifest, "%d %d\n", l, e);
+            }
+        const int failed = std::ferror(manifest);
+        if (std::fclose(manifest) || failed) {
+            err = "cannot write Halo placement manifest";
+            return false;
+        }
+    }
+#endif
     for (const auto& peer : t->peers()) {
         if (peer && peer->enable_p2p_output(dev_, ex_rows_, d_peer_join_)) {
             basalt::log::info("basalt deepseek41", "peer GPU %d: direct P2P expert output scatter enabled", peer->device());

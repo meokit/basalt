@@ -113,10 +113,12 @@ template <int T>
 __global__ void down(Job job, int offset, const float *hidden, float *y) {
   int r = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
   float sum = 0;
-  for (int e = 0; e < job.count; e++)
+  int start = gridDim.y == 1 ? 0 : blockIdx.y;
+  int end = gridDim.y == 1 ? job.count : start + 1;
+  for (int e = start; e < end; e++)
     sum += dot<T, ff>(job.ptr[e] + offset + r * (ff / 256) * block(T),
                       hidden + ff * e, lane);
   if (!lane)
-    y[r] = sum;
+    y[start * dim + r] = sum;
 }
 } // namespace halo

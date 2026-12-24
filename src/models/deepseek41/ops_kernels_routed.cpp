@@ -1,5 +1,6 @@
 // src/models/deepseek41/ops_kernels_routed.cpp - KernelOps routed and shared experts: window lookup, id waits and the shared-expert graphs.
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include "models/deepseek41/halo.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -66,7 +67,9 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         }
     }
     core::ExpertTier::Lookup lk;
-    if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
+    HaloRows halo_rows;
+    if (!tier_->lookup(tl, uniq, nu, lk, err, halo_rows.mask())) return false;
+    if (!halo_rows.start(m_.pack(), il, nu, T, h_ids_, uidx, h_x_, h_rows_, err)) return false;
     const int n_fetched = tier_->fetch_rows(tl, lk, start);
     bool cpu = false, reading = false, on_peer = false;
     for (int i = 0; i < nu; ++i) {
@@ -75,7 +78,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         on_peer = on_peer || lk.peer[i];
     }
     const bool p2p_direct = peer != nullptr && peer->p2p_output();
-    const bool p2p_join = p2p_direct && peer->p2p_signal() && on_peer && !cpu && !reading;
+    const bool p2p_join = p2p_direct && peer->p2p_signal() && on_peer && !cpu && !reading && !halo_rows.active();
     uint32_t peer_seq = 0;
     if (p2p_join) {
         peer_seq = ++sc_->peer_join_seq;
@@ -297,10 +300,10 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     for (int r = 0; r < T * K; ++r)
         rp.p[r] = (lk.dev[uidx[r]] || (p2p_direct && lk.peer[uidx[r]]))
                       ? ex_rows_ + (size_t) r * n
-                      : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
+                      : (lk.dropped[uidx[r]] && !halo_rows.remote(uidx[r])) ? tier_->zero_row() : d_rows_ + (size_t) r * n;
     if (p2p_join) {
         kernels::wait_word(d_peer_join_, peer_seq, stream);
-    } else if (cpu || reading || on_peer) {
+    } else if (cpu || reading || on_peer || halo_rows.active()) {
         jw.word = h_join_;
         jw.value = ++sc_->join_seq;
         jw.armed = true;
@@ -317,6 +320,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         overlap_ok = fn(ctx);
     }
     // the CPU's share ran while the GPU works; its rows land in their rows
+    if (!halo_rows.finish(err)) return false;
     if (cpu) join.now();
     if (reading) {
         if (!tier_->run_reading_cpu(tl, h_x_, lk, start, tok, row, h_rows_, err)) return false;
@@ -400,7 +404,9 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     if (shared_out) await_ids(st, K);
     else core::window_sync::host_sync(st);
     core::ExpertTier::Lookup lk;
-    if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
+    HaloRows halo_rows;
+    if (!tier_->lookup(tl, h_ids_, K, lk, err, halo_rows.mask())) return false;
+    if (!halo_rows.start(m_.pack(), il, K, 1, h_ids_, nullptr, h_x_, h_rows_, err)) return false;
     const int n_fetched = tier_->fetch(tl, lk);
     bool cpu = false, reading = false, on_peer = false;
     for (int k = 0; k < K; ++k) {
@@ -409,7 +415,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         on_peer = on_peer || lk.peer[k];
     }
     const bool p2p_direct = peer != nullptr && peer->p2p_output();
-    const bool p2p_join = p2p_direct && peer->p2p_signal() && on_peer && !cpu && !reading;
+    const bool p2p_join = p2p_direct && peer->p2p_signal() && on_peer && !cpu && !reading && !halo_rows.active();
     uint32_t peer_seq = 0;
     if (p2p_join) {
         peer_seq = ++sc_->peer_join_seq;
@@ -609,10 +615,10 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     for (int k = 0; k < K; ++k)
         rp.p[k] = (lk.dev[k] || (p2p_direct && lk.peer[k]))
                       ? ex_rows_ + (size_t) k * g_.n_embd
-                      : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
+                      : (lk.dropped[k] && !halo_rows.remote(k)) ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
     if (p2p_join) {
         kernels::wait_word(d_peer_join_, peer_seq, stream);
-    } else if (cpu || reading || on_peer) {
+    } else if (cpu || reading || on_peer || halo_rows.active()) {
         jw.word = h_join_;
         jw.value = ++sc_->join_seq;
         jw.armed = true;
@@ -628,6 +634,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         overlap_ok = fn(ctx);
     }
     // the CPU's share ran while the GPU works; its rows land in the router index's row
+    if (!halo_rows.finish(err)) return false;
     if (cpu) join.now();
     if (reading) {
         if (!tier_->run_reading_cpu(tl, h_x_, lk, nullptr, nullptr, nullptr, h_rows_, err)) return false;

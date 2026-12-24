@@ -1,6 +1,6 @@
 # USB4 expert worker for the Flash 1214 IQ2_XXS pack
 
-Standalone fork experiment. The CUDA server does not yet call this worker.
+Opt-in Linux decode path for this fork. Default serving remains local.
 The two Linux machines need exclusive access to an existing DSX tbstream
 device on each end. No driver or privilege changes are needed. The application
 protocol differs from DSX. Stop other clients and workers before opening
@@ -21,13 +21,47 @@ the host's built libggml-base from build/bin.
    creates new files only. Use a fresh directory for another pack.
 3. On Halo run `./halo-worker 64`. For optional warmup pass a second
    argument naming a text file with one zero-based layer and expert ID
-   per line. Each mapped slot holds the largest expert in the pack.
+   per line. Each mapped slot is sized for its current expert.
    Slots are allocated on demand and replaced in LRU order. At 64 slots
    the mapped pool uses up to 737 MiB. A miss performs a synchronous
    local file read. Choose a larger pool for sustained use.
 4. On the host run `timeout 120 ./halo-check /path/to/flash1214.basalt`.
    Stop the worker with Ctrl-C after testing. Restart both processes
    after an interrupted transfer to avoid reusing partial frames.
+
+## Use from the CUDA server
+
+Build the fork with the deepseek41 model enabled and install its locked
+Python environment. Use a v2 Flash 1214 pack with the v5 experts layout
+and a single whole-model tier (tested with two GPUs in peer mode).
+Use the same executable, model, prompt settings and GPU/RAM budgets for
+both runs. The pack stays on the CUDA host.
+
+1. Start an ordinary server with `BASALT_HALO_EXPORT=/absolute/path/to/list`
+   and `bin/basalt serve --config /path/to/config.json`. The export path
+   must be new. Wait for the model to load. The file lists experts absent
+   from the local GPUs and RAM at startup. Run the baseline, then stop it.
+2. Copy the list to the worker directory on Halo. For the measured 10,040
+   entries run `./halo-worker 10100 list`. Wait for the preloaded message.
+   The slot limit is 10,800 and the mapped weight budget is 104 GiB.
+   Allow extra memory for ROCm and the OS. For a smaller pool omit the
+   list or supply a subset. File reads on a miss can dominate latency.
+3. Start the host with `BASALT_HALO=1 bin/basalt serve --config /path/to/config.json`.
+   Leave the export variable unset. Check the engine log for `[halo]`
+   requests and the worker log for misses. Regenerate the list if placement
+   changes. A stale list affects performance, not the requested IDs.
+4. With alias flash1214 and port 18091, run
+   `python3 bench.py copy:1 code:1 code:1 prose:1 mixed:4` on both builds.
+   The output includes server TG timings and end-to-end throughput.
+   Restart the worker after the engine disconnects.
+
+The host sends file-tier misses before local scheduling, receives the first
+response at the host join and processes any additional token rows in order.
+The separate-row mode returns one unweighted vector per requested expert.
+The original CUDA sum applies the routing weights exactly once. A failed
+exchange fails the request; restart the engine and worker to resynchronize.
+No large-chunk prompt processing path is redirected. The prompt tail can
+use decode windows and thus invoke Halo.
 
 ## Interface
 

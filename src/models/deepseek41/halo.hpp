@@ -1,0 +1,187 @@
+#pragma once
+#include "models/deepseek41/pack.hpp"
+#ifdef __linux__
+#include "../../../tools/halo/wire.hpp"
+#include <chrono>
+#include <cstring>
+#include <fstream>
+#include <mutex>
+#include <thread>
+#endif
+
+namespace basalt::models::deepseek41 {
+#ifdef __linux__
+// Serialize access to the single point-to-point endpoint. A failed exchange
+// poisons it: the next request must never consume a previous reply.
+class HaloLink {
+  public:
+    int fd = -1;
+    std::mutex mutex;
+    std::string path;
+    uint64_t model = 0, seq = 0, misses = 0, total = 0, windows = 0;
+    bool poisoned = false;
+    halo::Request request;
+    halo::Reply reply;
+    ~HaloLink() {
+        if (fd >= 0)
+            close(fd);
+    }
+    void connect(const Pack &pack) {
+        halo::check(!poisoned, "restart after failed Halo exchange");
+        if (fd >= 0) {
+            halo::check(path == pack.file.path(), "Halo model changed");
+            return;
+        }
+        const auto &g = pack.geo;
+        halo::check(g.n_embd == halo::dim && g.n_ff_exp == halo::ff && g.n_used == halo::top &&
+                        g.n_layers == halo::layers && g.n_expert == halo::experts,
+                    "unsupported Halo geometry");
+        path = pack.file.path();
+        std::ifstream f(path, std::ios::binary);
+        char h[128];
+        halo::check(f.read(h, 64) && !memcmp(h, "BASALTMF\x02\0\0\0", 12), "Halo needs v2 pack");
+        for (int i = 0; i < 511 && f.read(h, 128); i++) {
+            if (!strncmp(h, "experts", 64)) {
+                memcpy(&model, h + 80, 8);
+                break;
+            }
+        }
+        halo::check(model != 0, "missing expert digest");
+        fd = open("/dev/tbstream0", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        halo::check(fd >= 0, "cannot open Halo stream");
+    }
+    void io(void *buf, size_t size, bool send) {
+        auto p = static_cast<char *>(buf);
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (size) {
+            auto n = send ? write(fd, p, size) : read(fd, p, size);
+            if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
+                halo::check(std::chrono::steady_clock::now() < deadline, "Halo timeout");
+                std::this_thread::yield();
+                continue;
+            }
+            halo::check(n > 0, "Halo disconnected");
+            p += n;
+            size -= n;
+        }
+    }
+};
+#endif
+class HaloRows {
+    bool remote_[core::ExpertTier::kMaxK]{};
+#ifdef __linux__
+    HaloLink *link_ = nullptr;
+    std::unique_lock<std::mutex> lock_;
+    int row_ = 0, tokens_ = 0;
+    int dest_[halo::top];
+    const int *index_ = nullptr;
+    const int32_t *ids_ = nullptr;
+    const float *input_ = nullptr;
+    float *output_ = nullptr;
+    bool pending_ = false;
+    void submit() {
+        auto &r = link_->request;
+        while (row_ < tokens_) {
+            int t = row_++;
+            r.count = 0;
+            for (int j = 0; j < halo::top; j++) {
+                int pos = t * halo::top + j;
+                if (!remote_[index_ ? index_[pos] : pos])
+                    continue;
+                dest_[r.count] = pos;
+                r.ids[r.count] = ids_[pos];
+                r.weights[r.count++] = 1.f;
+            }
+            if (!r.count)
+                continue;
+            r.seq = ++link_->seq;
+            memcpy(r.x.data(), input_ + t * halo::dim, sizeof(r.x));
+            pending_ = true;
+            link_->io(&r, sizeof(r), true);
+            return;
+        }
+    }
+#endif
+  public:
+    bool *mask() {
+#ifdef __linux__
+        static const bool enabled = [] {
+            const char *v = getenv("BASALT_HALO");
+            return v && !strcmp(v, "1");
+        }();
+        if (enabled)
+            return remote_;
+#endif
+        return nullptr;
+    }
+    bool remote(int i) const { return remote_[i]; }
+    bool active() const {
+#ifdef __linux__
+        return pending_;
+#else
+        return false;
+#endif
+    }
+    bool start(const Pack &pack, int layer, int count, int tokens, const int32_t *ids, const int *index, const float *x,
+               float *output, std::string &err) {
+#ifdef __linux__
+        if (!mask() || !std::any_of(remote_, remote_ + count, [](bool b) { return b; }))
+            return true;
+        static HaloLink link;
+        link_ = &link;
+        lock_ = std::unique_lock<std::mutex>(link.mutex);
+        try {
+            link.connect(pack);
+            link.request.model = link.model;
+            link.request.reserved = halo::separate;
+            link.request.layer = layer;
+            link.request.clamp = std::max(0.f, pack.geo.clamp_exp[layer]);
+            ids_ = ids;
+            index_ = index;
+            tokens_ = tokens;
+            input_ = x;
+            output_ = output;
+            ++link.windows;
+            submit();
+        } catch (const std::exception &e) {
+            err = e.what();
+            return false;
+        }
+#endif
+        return true;
+    }
+    bool finish(std::string &err) {
+#ifdef __linux__
+        try {
+            while (pending_) {
+                auto &l = *link_;
+                auto &r = l.reply;
+                l.io(&r, sizeof(r), false);
+                halo::check(r.tag == halo::magic && r.seq == l.seq && r.reserved == halo::separate,
+                            "invalid Halo reply");
+                memcpy(output_ + dest_[0] * halo::dim, r.y.data(), sizeof(r.y));
+                for (int i = 1; i < l.request.count; i++)
+                    l.io(output_ + dest_[i] * halo::dim, sizeof(r.y), false);
+                l.misses += r.misses;
+                l.total += l.request.count;
+                if (l.seq == 1 || l.seq % 512 == 0)
+                    fprintf(stderr, "[halo] windows=%lu requests=%lu experts=%lu misses=%lu\n", l.windows, l.seq,
+                            l.total, l.misses);
+                pending_ = false;
+                submit();
+            }
+        } catch (const std::exception &e) {
+            err = e.what();
+            return false;
+        }
+#endif
+        return true;
+    }
+    ~HaloRows() {
+#ifdef __linux__
+        if (pending_)
+            link_->poisoned = true;
+#endif
+    }
+};
+} // namespace basalt::models::deepseek41

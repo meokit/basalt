@@ -23,6 +23,7 @@ struct Request {
   uint32_t reserved = 0;
   Row x{};
 };
+constexpr uint32_t separate = 0x484c4f31;
 struct Reply {
   uint64_t tag = magic, seq = 0;
   uint32_t misses = 0, reserved = 0;
