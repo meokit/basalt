@@ -8,7 +8,14 @@ struct Pair {
   const Byte *weight;
   int token;
 };
+constexpr int tile_cols = 8;
+struct Tile {
+  uint8_t count;
+  uint8_t pair[tile_cols];
+};
+static_assert(pairs_max <= 256);
 struct Inputs {
+  Tile tiles[pairs_max];
   Pair pairs[pairs_max];
   Row x[batch_max];
 };

@@ -146,6 +146,24 @@ static void check_batch(int fd, uint64_t model) {
               b->tag == magic && b->seq == seq && b->count == unsigned(np),
           "batch reply");
   };
+  auto parity = [&]() {
+    run(batch_q8);
+    std::vector<Row> expected(b->rows, b->rows + np);
+    run(batch_mmq);
+    for (int i = 0; i < np; i++) {
+      if (expected[i] != b->rows[i]) {
+        double err = 0, den = 0;
+        for (int j = 0; j < dim; j++) {
+          double ref = expected[i][j], diff = b->rows[i][j] - ref;
+          err += diff * diff;
+          den += ref * ref;
+        }
+        fprintf(stderr, "layer %d row %d MMQ mismatch rel %.9g\n", a[0].layer,
+                i, sqrt(err / den));
+        throw std::runtime_error("MMQ mismatch");
+      }
+    }
+  };
   double worst = 0, err = 0, norm = 0;
   int num = 0;
   for (int l = 0; l < layers; l++) {
@@ -154,7 +172,7 @@ static void check_batch(int fd, uint64_t model) {
     run(batch_fp);
     for (int i = 0; i < np; i++)
       check(serial[i] == b->rows[i], "FP32 batch mismatch");
-    run(batch_q8);
+    parity();
     for (int i = 0; i < np; i++) {
       double e = 0, d = 0;
       for (int j = 0; j < dim; j++) {
@@ -173,24 +191,43 @@ static void check_batch(int fd, uint64_t model) {
          sqrt(err / norm), worst);
   fflush(stdout);
   check(sqrt(err / norm) < 0.05 && worst < 0.2, "Q8 error outlier");
-  for (int n : {1, 4, 8}) {
+  for (int l : {0, 1, 2, 10, 20, 25, 35}) {
+    init(l, batch_max);
+    for (int i = 0; i < nt; i++)
+      for (int j = 0; j < a[i].count; j++)
+        a[i].ids[j] = j;
+    parity();
+    for (int i = 0; i < nt; i++)
+      for (int j = 0; j < a[i].count; j++)
+        a[i].ids[j] = i * top + j;
+    parity();
+  }
+  printf("MMQ rows match Q8 MMVQ, including repeated and distinct experts\n");
+  for (int n : {1, 4, 8, 16, 32}) {
     init(25, n);
-    for (auto mode : {0u, batch_fp, batch_q8}) {
-      std::vector<double> t;
-      for (int i = 0; i < 55; i++) {
-        auto start = Clock::now();
-        run(mode);
-        if (i >= 5)
-          t.push_back(
-              std::chrono::duration<double, std::micro>(Clock::now() - start)
-                  .count());
-      }
-      std::sort(t.begin(), t.end());
-      printf("tokens=%d pairs=%d %s p50_us=%.1f p95_us=%.1f\n", n, np,
-             !mode              ? "serial"
-             : mode == batch_fp ? "fp32"
-                                : "q8",
-             t[24], t[47]);
+    for (int pattern = 0; pattern < 2; pattern++) {
+      if (pattern)
+        for (int i = 0; i < nt; i++)
+          for (int j = 0; j < a[i].count; j++)
+            a[i].ids[j] = j;
+      if (n == 1 && pattern)
+        continue;
+      parity();
+      std::vector<double> t[2];
+      for (int i = 0; i < 27; i++)
+        for (int k = 0; k < 2; k++) {
+          int m = k ^ (i % 2);
+          auto start = Clock::now();
+          run(m ? batch_mmq : batch_q8);
+          if (i >= 2)
+            t[m].push_back(
+                std::chrono::duration<double, std::micro>(Clock::now() - start)
+                    .count());
+        }
+      for (auto &v : t)
+        std::sort(v.begin(), v.end());
+      printf("tokens=%d pairs=%d shared=%d p50_us mmvq=%.1f mmq=%.1f\n", n, np,
+             pattern, t[0][12], t[1][12]);
       fflush(stdout);
     }
   }

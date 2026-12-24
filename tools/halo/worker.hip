@@ -1,4 +1,4 @@
-#include "mmvq.hpp"
+#include "mmq.hpp"
 #include <algorithm>
 #include <fstream>
 #include <list>
@@ -126,7 +126,10 @@ struct Worker {
     const auto &first = req[0];
     const auto &l = table[first.layer];
     int off = 2 * blocks * block(l.gu);
-    int pairs = 0;
+    int pairs = 0, tiles = 0;
+    const bool group = Q && n > 1 && (first.reserved & ~255u) == batch_mmq;
+    uint8_t index[experts]{};
+
     for (int t = 0; t < n; t++) {
       const auto &r = req[t];
       check(r.tag == magic && r.model == model && r.seq == first.seq &&
@@ -138,9 +141,23 @@ struct Worker {
       for (int e = 0; e < r.count; e++) {
         check(r.weights[e] == 1.f, "batch requires unweighted rows");
         check(size_t(pairs) < cache.size(), "cache smaller than active batch");
-        host.pairs[pairs++] = {load(r.layer, r.ids[e], out.misses), t};
+        int id = r.ids[e];
+        check(id >= 0 && id < experts, "expert id");
+        if (group) {
+          if (!index[id] || host.tiles[index[id] - 1].count == tile_cols) {
+            index[id] = ++tiles;
+            host.tiles[tiles - 1].count = 0;
+          }
+          Tile &tile = host.tiles[index[id] - 1];
+          host.pairs[pairs] = {tile.count ? host.pairs[tile.pair[0]].weight
+                                          : load(r.layer, id, out.misses),
+                               t};
+          tile.pair[tile.count++] = pairs++;
+        } else
+          host.pairs[pairs++] = {load(r.layer, id, out.misses), t};
       }
     }
+    const bool reuse = group && tiles < pairs;
     ck(hipMemcpy(device, &host, offsetof(Inputs, x) + n * sizeof(Row),
                  hipMemcpyHostToDevice));
     if constexpr (Q)
@@ -148,8 +165,12 @@ struct Worker {
           reinterpret_cast<const float *>(device->x), quant);
 #define GU(t)                                                                  \
   case t:                                                                      \
-    batch_gu<t, Q>                                                             \
-        <<<dim3(ff / 4, pairs), 128>>>(device, quant, first.clamp, hidden);    \
+    if (reuse)                                                                 \
+      grouped<t, true><<<dim3(ff / 4, tiles), 128>>>(device, quant, 0,         \
+                                                     first.clamp, hidden);     \
+    else                                                                       \
+      batch_gu<t, Q>                                                           \
+          <<<dim3(ff / 4, pairs), 128>>>(device, quant, first.clamp, hidden);  \
     break;
     switch (l.gu) {
       GU(16) GU(19) GU(22) default : throw std::runtime_error("gate format");
@@ -160,14 +181,18 @@ struct Worker {
       quantize<<<pairs * ff / 128, 128>>>(hidden, quant);
 #define DOWN(t)                                                                \
   case t:                                                                      \
-    batch_down<t, Q>                                                           \
-        <<<dim3(dim / 4, pairs), 128>>>(device, off, hidden, quant, y);        \
+    if (reuse)                                                                 \
+      grouped<t, false>                                                        \
+          <<<dim3(dim / 4, tiles), 128>>>(device, quant, off, 0, y);           \
+    else                                                                       \
+      batch_down<t, Q>                                                         \
+          <<<dim3(dim / 4, pairs), 128>>>(device, off, hidden, quant, y);      \
     break;
     switch (l.d) {
       DOWN(10)
       DOWN(16)
-      DOWN(17) DOWN(18) DOWN(22) default
-          : throw std::runtime_error("down format");
+      DOWN(17)
+      DOWN(18) DOWN(22) default : throw std::runtime_error("down format");
     }
 #undef DOWN
     ck(hipGetLastError());
@@ -250,6 +275,7 @@ int main(int argc, char **argv) try {
     auto reply = std::make_unique<BatchReply>();
     Request &r = req[0];
     uint64_t calls = 0, misses = 0;
+    uint64_t hist[batch_max + 1][pairs_max + 1]{};
     while (transfer(fd, &r, sizeof(r), false)) {
       if (batched(r.reserved)) {
         int n = r.reserved & 255;
@@ -260,11 +286,21 @@ int main(int argc, char **argv) try {
                 "incomplete batch");
         reply->seq = r.seq;
         reply->misses = 0;
-        if ((r.reserved & ~255u) == batch_q8)
+        if ((r.reserved & ~255u) != batch_fp)
           w.batch<true>(req.get(), n, *reply);
         else
           w.batch<false>(req.get(), n, *reply);
         transfer(fd, reply.get(), BatchReply::bytes(reply->count), true);
+        unsigned char uses[experts]{};
+        for (int t = 0; t < n; t++)
+          for (int j = 0; j < req[t].count; j++) {
+            int e = req[t].ids[j];
+            int count = ++uses[e];
+            if (count > 1)
+              hist[n][count - 1]--;
+            hist[n][count]++;
+          }
+        hist[n][0]++;
         misses += reply->misses;
         calls++;
         if (calls % 256 == 0)
@@ -284,6 +320,15 @@ int main(int argc, char **argv) try {
         fprintf(stderr, "calls=%lu misses=%lu\n", calls, misses);
     }
     close(fd);
+    for (int n = 1; n <= batch_max; n++)
+      if (hist[n][0]) {
+        fprintf(stderr, "reuse session=%d tokens=%d calls=%lu multiplicity",
+                session + 1, n, hist[n][0]);
+        for (int m = 1; m <= pairs_max; m++)
+          if (hist[n][m])
+            fprintf(stderr, " %d=%lu", m, hist[n][m]);
+        fprintf(stderr, "\n");
+      }
     fprintf(stderr, "session=%d calls=%lu misses=%lu\n", session + 1, calls,
             misses);
   }

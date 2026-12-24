@@ -66,9 +66,11 @@ inline Reply call(int fd, Request &r) {
 
 namespace halo {
 constexpr int batch_max = 32, pairs_max = batch_max * top;
+constexpr uint32_t batch_mmq = 0x424d0000;
 constexpr uint32_t batch_fp = 0x42460000, batch_q8 = 0x42510000;
 inline bool batched(uint32_t mode) {
-  return (mode & ~255u) == batch_fp || (mode & ~255u) == batch_q8;
+  return (mode & ~255u) == batch_mmq || (mode & ~255u) == batch_fp ||
+         (mode & ~255u) == batch_q8;
 }
 struct BatchReply {
   uint64_t tag = magic, seq = 0;

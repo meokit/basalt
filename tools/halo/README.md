@@ -75,12 +75,23 @@ the new request types. The worker selects the path from each request.
 | 1 | one token per transfer | original FP32 |
 | batch | up to 32 active tokens per transfer | batched FP32 |
 | q8 | up to 32 active tokens per transfer | Q8_1 MMVQ |
+| mmq | up to 32 active tokens per transfer | Q8_1 grouped MMQ for repeated experts |
 
 The batch frame contains only tokens with remote work. Each token names
 1–6 experts. The response is one contiguous collection of unweighted
 rows in token-major order. Reserve at least as many worker slots as
-active pairs (192 covers the largest frame). Each pair reads its own
-weight blocks, even when another token routes to the same expert.
+active pairs (192 covers the largest frame). With `BASALT_HALO=mmq` the worker groups pairs
+by expert within a layer and a frame. Each wave processes one output row
+and accumulates up to eight token columns. It unpacks each weight fragment
+once per tile for Gate, Up and Down. Each token keeps its own activation
+and output. A nine-token group uses an eight-column tile and a singleton.
+Frames with no repeats fall back to MMVQ. This does not change the number
+of rows returned across USB4. Large prefill chunks still use the local path.
+
+At disconnect the worker prints an expert multiplicity histogram per
+active token count. For multiplicity m, the entry counts groups of m
+uses. Such a group needs ceil(m / 8) weight tiles in grouped mode.
+This is a count of logical reads, not a hardware bandwidth counter.
 
 Q8_1 quantizes the normalized activation and the SwiGLU intermediate in
 32-value groups inside the worker. Wire activations and outputs remain
@@ -95,8 +106,11 @@ After a transport error restart both endpoints.
 
 For a standalone test start `./halo-worker 192` then run
 `BASALT_HALO_CHECK_BATCH=1 ./halo-check /path/to/flash1214.basalt`.
-The checker compares the FP32 rows exactly, reports Q8_1 relative L2
-error, then times serial and batched calls with 1, 4 and 8 tokens.
+The checker compares FP32 paths exactly and reports Q8_1 relative L2
+error. It also compares grouped results against MMVQ element by element,
+including all-distinct and repeated routing. It alternates timed MMVQ
+and grouped requests at 1, 4, 8, 16 and 32 tokens with partially overlapping
+and highly shared expert sets. These timings include the USB4 round trip.
 
 ## Interface
 

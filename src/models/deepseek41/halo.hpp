@@ -121,13 +121,14 @@ class HaloRows {
 #ifdef __linux__
         static const int enabled = [] {
             const char *v = getenv("BASALT_HALO");
+            if (v && !strcmp(v, "mmq")) return 4;
             if (v && !strcmp(v, "q8"))
                 return 3;
             if (v && !strcmp(v, "batch"))
                 return 2;
             return v && !strcmp(v, "1") ? 1 : 0;
         }();
-        mode_ = enabled == 3 ? halo::batch_q8 : enabled == 2 ? halo::batch_fp : 0;
+        mode_ = enabled == 4 ? halo::batch_mmq : enabled == 3 ? halo::batch_q8 : enabled == 2 ? halo::batch_fp : 0;
         if (enabled)
             return remote_;
 #endif
