@@ -125,7 +125,7 @@ __device__ inline void tile_product(const Inputs *in, const Tile &tile,
                                     const block_q8_1 *x, int off, float limit,
                                     float *out) {
   constexpr int N = Gate ? dim : ff, M = Gate ? ff : dim;
-  int r = blockIdx.x * 4 + threadIdx.x / 32;
+  int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   auto w = in->pairs[tile.pair[0]].weight + off + r * (N / 256) * block(T);
   int cols[C];
 #pragma unroll

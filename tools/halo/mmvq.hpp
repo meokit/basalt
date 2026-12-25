@@ -69,7 +69,7 @@ __device__ inline float qdot(const Byte *p, const block_q8_1 *x, int lane) {
 template <int T, bool Q>
 __global__ void batch_gu(const Inputs *in, const block_q8_1 *q, float limit,
                          float *hidden) {
-  int i = blockIdx.y, r = blockIdx.x * 4 + threadIdx.x / 32,
+  int i = blockIdx.y, r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32,
       lane = threadIdx.x % 32;
   Pair a = in->pairs[i];
   const Byte *g = a.weight + r * (dim / 256) * block(T);
@@ -95,7 +95,7 @@ __global__ void batch_gu(const Inputs *in, const block_q8_1 *q, float limit,
 template <int T, bool Q>
 __global__ void batch_down(const Inputs *in, int off, const float *hidden,
                            const block_q8_1 *q, float *out) {
-  int i = blockIdx.y, r = blockIdx.x * 4 + threadIdx.x / 32,
+  int i = blockIdx.y, r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32,
       lane = threadIdx.x % 32;
   auto w = in->pairs[i].weight + off + r * (ff / 256) * block(T);
   float v;

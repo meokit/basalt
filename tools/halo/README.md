@@ -182,3 +182,9 @@ normal GPU slot rules still apply. The switch tests window width, so it
 also applies to four-row verification windows. Leave unset for the
 original placement policy. Routing and top-k are unchanged. Moving a
 dot product between CPU and GPU can change rounding and generated tokens.
+
+For mapped Q8/MMQ batches of up to four input rows, the worker uses
+64 threads per expert projection block on gfx1151. Set `HALO_SPIN=1`
+to request HIP active waiting during GPU synchronization. This can reduce
+latency for single-expert calls at the cost of extra CPU use. It does
+not change the blocking USB4 read while waiting for the next request.

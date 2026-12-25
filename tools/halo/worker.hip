@@ -186,6 +186,10 @@ struct Worker {
       }
     }
     const bool reuse = group && tiles < pairs;
+    // One wave computes one row. Two waves per block reduce the small
+    // decode batch tail on gfx1151. Quantization keeps its own grid.
+    const int waves = direct && Q && n <= 4 ? 2 : 4;
+    static_assert(ff % 4 == 0 && dim % 4 == 0);
     if (!direct)
       ck(hipMemcpy(device, &host, offsetof(Inputs, x) + n * sizeof(Row),
                    hipMemcpyHostToDevice));
@@ -195,14 +199,14 @@ struct Worker {
 #define GU(t)                                                                  \
   case t:                                                                      \
     if (reuse && widest <= 4)                                                  \
-      grouped<t, true, true><<<dim3(ff / 4, tiles), 128>>>(                    \
+      grouped<t, true, true><<<dim3(ff / waves, tiles), waves * 32>>>(         \
           device, quant, 0, first.clamp, hidden);                              \
     else if (reuse)                                                            \
-      grouped<t, true, false><<<dim3(ff / 4, tiles), 128>>>(                   \
+      grouped<t, true, false><<<dim3(ff / waves, tiles), waves * 32>>>(        \
           device, quant, 0, first.clamp, hidden);                              \
     else                                                                       \
-      batch_gu<t, Q>                                                           \
-          <<<dim3(ff / 4, pairs), 128>>>(device, quant, first.clamp, hidden);  \
+      batch_gu<t, Q><<<dim3(ff / waves, pairs), waves * 32>>>(                 \
+          device, quant, first.clamp, hidden);                                 \
     break;
     switch (l.gu) {
       GU(16) GU(19) GU(22) default : throw std::runtime_error("gate format");
@@ -214,14 +218,14 @@ struct Worker {
 #define DOWN(t)                                                                \
   case t:                                                                      \
     if (reuse && widest <= 4)                                                  \
-      grouped<t, false, true>                                                  \
-          <<<dim3(dim / 4, tiles), 128>>>(device, quant, off, 0, result);      \
+      grouped<t, false, true><<<dim3(dim / waves, tiles), waves * 32>>>(       \
+          device, quant, off, 0, result);                                      \
     else if (reuse)                                                            \
-      grouped<t, false, false>                                                 \
-          <<<dim3(dim / 4, tiles), 128>>>(device, quant, off, 0, result);      \
+      grouped<t, false, false><<<dim3(dim / waves, tiles), waves * 32>>>(      \
+          device, quant, off, 0, result);                                      \
     else                                                                       \
-      batch_down<t, Q>                                                         \
-          <<<dim3(dim / 4, pairs), 128>>>(device, off, hidden, quant, result); \
+      batch_down<t, Q><<<dim3(dim / waves, pairs), waves * 32>>>(              \
+          device, off, hidden, quant, result);                                 \
     break;
     switch (l.d) {
       DOWN(10)
@@ -286,6 +290,9 @@ int main(int argc, char **argv) try {
   check(argc == 2 || argc == 3, "usage: halo-worker CACHE_SLOTS [PRELOAD]");
   int slots = std::stoi(argv[1]);
   check(slots >= top && slots <= 10800, "cache slots outside 6..10800");
+  if (const char *spin = std::getenv("HALO_SPIN");
+      spin && std::string(spin) == "1")
+    ck(hipSetDeviceFlags(hipDeviceScheduleSpin));
   Worker w(slots);
   if (argc == 3) {
     std::ifstream list(argv[2]);
