@@ -170,7 +170,8 @@ single-request checker does not exercise the batch path.
 
 Build with `bash build.sh io-test` and run `halo-io-test` from the staged
 model directory to compare copied and mapped results byte for byte across
-all layers, batch formats and widths 1, 2, 4 and 8. No stream is opened.
+all layers, batch formats and widths 1, 2, 3, 4 and 8. Both unique and
+repeated expert assignments are covered. No stream is opened.
 
 ### Four-row pinned expert fetch
 
@@ -183,8 +184,15 @@ also applies to four-row verification windows. Leave unset for the
 original placement policy. Routing and top-k are unchanged. Moving a
 dot product between CPU and GPU can change rounding and generated tokens.
 
-For mapped Q8/MMQ batches of up to four input rows, the worker uses
-64 threads per expert projection block on gfx1151. Set `HALO_SPIN=1`
+### Small batch kernels on gfx1151
+
+Mapped Q8/MMQ batches with up to four token–expert pairs fuse gate/up,
+SwiGLU and Q8_1 packing unless MMQ is sharing a weight tile. Each fused
+block produces one 32-value group using 512 threads for one or three
+pairs and 256 for two or four. The unfused projections and down kernel
+use 64 threads per block for up to four input rows.
+
+Set `HALO_SPIN=1`
 to request HIP active waiting during GPU synchronization. This can reduce
 latency for single-expert calls at the cost of extra CPU use. It does
 not change the blocking USB4 read while waiting for the next request.

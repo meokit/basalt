@@ -19,9 +19,8 @@ struct Inputs {
   Pair pairs[pairs_max];
   Row x[batch_max];
 };
-__global__ void quantize(const float *x, block_q8_1 *out) {
-  int i = blockIdx.x * 128 + threadIdx.x;
-  float v = x[i], m = fabsf(v), s = v;
+__device__ inline void quantize_lane(float v, int i, block_q8_1 *out) {
+  float m = fabsf(v), s = v;
   for (int j = 16; j; j >>= 1) {
     m = fmaxf(m, __shfl_xor(m, j, 32));
     s += __shfl_xor(s, j, 32);
@@ -31,6 +30,10 @@ __global__ void quantize(const float *x, block_q8_1 *out) {
   b.qs[i % 32] = m == 0 ? 0 : int8_t(roundf(v / d));
   if (i % 32 == 0)
     b.ds = make_half2(d, s);
+}
+__global__ void quantize(const float *x, block_q8_1 *out) {
+  int i = blockIdx.x * 128 + threadIdx.x;
+  quantize_lane(x[i], i, out);
 }
 template <int T, int N>
 __device__ inline float qdot(const Byte *p, const block_q8_1 *x, int lane) {
@@ -67,10 +70,8 @@ __device__ inline float qdot(const Byte *p, const block_q8_1 *x, int lane) {
 // One wave per output row. Compact token/expert pairs allow different
 // route counts per token and noncontiguous, independently cached weights.
 template <int T, bool Q>
-__global__ void batch_gu(const Inputs *in, const block_q8_1 *q, float limit,
-                         float *hidden) {
-  int i = blockIdx.y, r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32,
-      lane = threadIdx.x % 32;
+__device__ inline float gu_row(const Inputs *in, const block_q8_1 *q,
+                               float limit, int i, int r, int lane) {
   Pair a = in->pairs[i];
   const Byte *g = a.weight + r * (dim / 256) * block(T);
   const Byte *u = g + blocks * block(T);
@@ -84,13 +85,39 @@ __global__ void batch_gu(const Inputs *in, const block_q8_1 *q, float limit,
     vg = dot<T, dim>(g, x, lane);
     vu = dot<T, dim>(u, x, lane);
   }
-  if (!lane) {
-    if (limit > 0) {
-      vg = fminf(vg, limit);
-      vu = fminf(limit, fmaxf(-limit, vu));
-    }
-    hidden[i * ff + r] = vg / (1.f + expf(-vg)) * vu;
+  if (lane)
+    return 0;
+  if (limit > 0) {
+    vg = fminf(vg, limit);
+    vu = fminf(limit, fmaxf(-limit, vu));
   }
+  return vg / (1.f + expf(-vg)) * vu;
+}
+template <int T, bool Q>
+__global__ void batch_gu(const Inputs *in, const block_q8_1 *q, float limit,
+                         float *hidden) {
+  const int i = blockIdx.y,
+            r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  const float v = gu_row<T, Q>(in, q, limit, i, r, threadIdx.x % 32);
+  if (threadIdx.x % 32 == 0)
+    hidden[i * ff + r] = v;
+}
+
+// Each block owns one full Q8_1 group. Its first wave packs the 32
+// SwiGLU results with the same reduction order as the separate kernel.
+template <int T>
+__global__ void fused_gu(const Inputs *in, const block_q8_1 *q, float limit,
+                         block_q8_1 *dest) {
+  __shared__ float values[32];
+  const int lane = threadIdx.x % 32, i = blockIdx.y, base = blockIdx.x * 32;
+  for (int j = threadIdx.x / 32; j < 32; j += blockDim.x / 32) {
+    float v = gu_row<T, true>(in, q, limit, i, base + j, lane);
+    if (!lane)
+      values[j] = v;
+  }
+  __syncthreads();
+  if (threadIdx.x < 32)
+    quantize_lane(values[lane], i * ff + base + lane, dest);
 }
 template <int T, bool Q>
 __global__ void batch_down(const Inputs *in, int off, const float *hidden,

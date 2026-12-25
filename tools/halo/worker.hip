@@ -83,7 +83,7 @@ struct Worker {
       ck(hipHostGetDevicePointer(&ptr, response, 0));
       mapped_response = static_cast<BatchReply *>(ptr);
     }
-    ck(hipMalloc(&quant, pairs_max * ff / 32 * sizeof(block_q8_1)));
+    ck(hipMalloc(&quant, (pairs_max * ff + 4 * ff) / 32 * sizeof(block_q8_1)));
     ck(hipMalloc(&y, pairs_max * sizeof(Row)));
     fprintf(stderr, "ready %s slots=%zu max_bytes=%lu\n", prop.gcnArchName,
             cache.size(), capacity * cache.size());
@@ -186,6 +186,11 @@ struct Worker {
       }
     }
     const bool reuse = group && tiles < pairs;
+    // The input and output quantizations must not alias within fused_gu.
+    const bool fuse = direct && Q && !reuse && pairs <= 4;
+    auto *hq = fuse ? quant + pairs_max * ff / 32 : quant;
+    static_assert(batch_max * dim <= pairs_max * ff && ff % 32 == 0);
+    const int threads = pairs % 2 ? 512 : 256;
     // One wave computes one row. Two waves per block reduce the small
     // decode batch tail on gfx1151. Quantization keeps its own grid.
     const int waves = direct && Q && n <= 4 ? 2 : 4;
@@ -198,7 +203,10 @@ struct Worker {
           reinterpret_cast<const float *>(device->x), quant);
 #define GU(t)                                                                  \
   case t:                                                                      \
-    if (reuse && widest <= 4)                                                  \
+    if (fuse)                                                                  \
+      fused_gu<t>                                                              \
+          <<<dim3(ff / 32, pairs), threads>>>(device, quant, first.clamp, hq); \
+    else if (reuse && widest <= 4)                                             \
       grouped<t, true, true><<<dim3(ff / waves, tiles), waves * 32>>>(         \
           device, quant, 0, first.clamp, hidden);                              \
     else if (reuse)                                                            \
@@ -214,7 +222,8 @@ struct Worker {
 #undef GU
     ck(hipGetLastError());
     if constexpr (Q)
-      quantize<<<pairs * ff / 128, 128>>>(hidden, quant);
+      if (!fuse)
+        quantize<<<pairs * ff / 128, 128>>>(hidden, quant);
 #define DOWN(t)                                                                \
   case t:                                                                      \
     if (reuse && widest <= 4)                                                  \
@@ -225,7 +234,7 @@ struct Worker {
           device, quant, off, 0, result);                                      \
     else                                                                       \
       batch_down<t, Q><<<dim3(dim / waves, pairs), waves * 32>>>(              \
-          device, off, hidden, quant, result);                                 \
+          device, off, hidden, hq, result);                                    \
     break;
     switch (l.d) {
       DOWN(10)
