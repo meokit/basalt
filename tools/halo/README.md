@@ -1,5 +1,7 @@
 # USB4 expert worker for the Flash 1214 IQ2_XXS pack
 
+[Fork TODO and benchmark notes](../../FORK_TODO.md)
+
 Opt-in Linux decode path for this fork. Default serving remains local.
 The two Linux machines need exclusive access to an existing DSX tbstream
 device on each end. No driver or privilege changes are needed. The application
@@ -155,3 +157,28 @@ set `LD_LIBRARY_PATH=/opt/rocm/lib` if needed.
 Tested with the 0.10.0 Flash 1214 UD-IQ2_XXS pack, llama.cpp revision
 `ebd048fc5e4b43ec4e0b4abe0b9bf66e1724dad0` on the worker and
 `52d42686560a9e8f441f9b9780c8890c37d2802d` on the checker.
+
+### Mapped batch I/O on Strix Halo
+
+Set `HALO_DIRECT=1` on the HIP worker to use mapped host buffers for
+batched requests and replies. The GPU reads the packed input directly and
+writes each expert row into its final reply slot. The worker waits for the
+stream before transmitting and reuses the buffers after the blocking write.
+This preserves the batch wire format and arithmetic. It does not map
+memory across USB4. Unset the variable for the copy-based path. The
+single-request checker does not exercise the batch path.
+
+Build with `bash build.sh io-test` and run `halo-io-test` from the staged
+model directory to compare copied and mapped results byte for byte across
+all layers, batch formats and widths 1, 2, 4 and 8. No stream is opened.
+
+### Four-row pinned expert fetch
+
+On the host, set `BASALT_HALO_FETCH=1` alongside `BASALT_HALO=mmq` to
+allow one pinned CPU expert to run on the main GPU in a four-row window.
+When the file tier is open, this needs at least three eligible misses,
+no other local misses and no pending file reads in that lookup. The
+normal GPU slot rules still apply. The switch tests window width, so it
+also applies to four-row verification windows. Leave unset for the
+original placement policy. Routing and top-k are unchanged. Moving a
+dot product between CPU and GPU can change rounding and generated tokens.

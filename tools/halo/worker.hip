@@ -3,6 +3,7 @@
 #include <fstream>
 #include <list>
 #include <memory>
+#include <new>
 #include <sys/stat.h>
 #include <vector>
 using namespace halo;
@@ -22,7 +23,14 @@ struct Slot {
   Byte *gpu = nullptr;
 };
 struct Worker {
-  Inputs host{}, *device = nullptr;
+  Inputs staging{}, *mapped = nullptr, *alias = nullptr, *gpu_inputs = nullptr;
+  BatchReply *response = nullptr, *mapped_response = nullptr;
+  // The mapped reply is owned by this worker. The blocking stream write
+  // finishes before the next request can overwrite it.
+  bool direct = [] {
+    const char *mode = std::getenv("HALO_DIRECT");
+    return mode && std::string(mode) == "1";
+  }();
   block_q8_1 *quant = nullptr;
   Layer table[layers]{};
   int fd = -1;
@@ -63,7 +71,18 @@ struct Worker {
     check(prop.warpSize == 32, "wave32 required");
     ck(hipMalloc(&x, sizeof(Row)));
     ck(hipMalloc(&hidden, pairs_max * ff * sizeof(float)));
-    ck(hipMalloc(&device, sizeof(Inputs)));
+    ck(hipMalloc(&gpu_inputs, sizeof(Inputs)));
+    if (direct) {
+      ck(hipHostMalloc(&mapped, sizeof(Inputs), hipHostMallocMapped));
+      ck(hipHostMalloc(&response, sizeof(BatchReply), hipHostMallocMapped));
+      new (mapped) Inputs{};
+      new (response) BatchReply{};
+      void *ptr = nullptr;
+      ck(hipHostGetDevicePointer(&ptr, mapped, 0));
+      alias = static_cast<Inputs *>(ptr);
+      ck(hipHostGetDevicePointer(&ptr, response, 0));
+      mapped_response = static_cast<BatchReply *>(ptr);
+    }
     ck(hipMalloc(&quant, pairs_max * ff / 32 * sizeof(block_q8_1)));
     ck(hipMalloc(&y, pairs_max * sizeof(Row)));
     fprintf(stderr, "ready %s slots=%zu max_bytes=%lu\n", prop.gcnArchName,
@@ -73,7 +92,11 @@ struct Worker {
     for (auto &s : cache)
       if (s.data)
         (void)hipHostFree(s.data);
-    (void)hipFree(device);
+    if (mapped)
+      (void)hipHostFree(mapped);
+    if (response)
+      (void)hipHostFree(response);
+    (void)hipFree(gpu_inputs);
     (void)hipFree(quant);
     (void)hipFree(x);
     (void)hipFree(hidden);
@@ -123,6 +146,10 @@ struct Worker {
     return victim->gpu;
   }
   template <bool Q> void batch(const Request *req, int n, BatchReply &out) {
+    check(!direct || &out == response, "wrong mapped output");
+    Inputs &host = direct ? *mapped : staging;
+    Inputs *device = direct ? alias : gpu_inputs;
+    float *result = direct ? mapped_response->rows[0].data() : y;
     const auto &first = req[0];
     const auto &l = table[first.layer];
     int off = 2 * blocks * block(l.gu);
@@ -159,8 +186,9 @@ struct Worker {
       }
     }
     const bool reuse = group && tiles < pairs;
-    ck(hipMemcpy(device, &host, offsetof(Inputs, x) + n * sizeof(Row),
-                 hipMemcpyHostToDevice));
+    if (!direct)
+      ck(hipMemcpy(device, &host, offsetof(Inputs, x) + n * sizeof(Row),
+                   hipMemcpyHostToDevice));
     if constexpr (Q)
       quantize<<<n * dim / 128, 128>>>(
           reinterpret_cast<const float *>(device->x), quant);
@@ -187,13 +215,13 @@ struct Worker {
   case t:                                                                      \
     if (reuse && widest <= 4)                                                  \
       grouped<t, false, true>                                                  \
-          <<<dim3(dim / 4, tiles), 128>>>(device, quant, off, 0, y);           \
+          <<<dim3(dim / 4, tiles), 128>>>(device, quant, off, 0, result);      \
     else if (reuse)                                                            \
       grouped<t, false, false>                                                 \
-          <<<dim3(dim / 4, tiles), 128>>>(device, quant, off, 0, y);           \
+          <<<dim3(dim / 4, tiles), 128>>>(device, quant, off, 0, result);      \
     else                                                                       \
       batch_down<t, Q>                                                         \
-          <<<dim3(dim / 4, pairs), 128>>>(device, off, hidden, quant, y);      \
+          <<<dim3(dim / 4, pairs), 128>>>(device, off, hidden, quant, result); \
     break;
     switch (l.d) {
       DOWN(10)
@@ -204,7 +232,10 @@ struct Worker {
 #undef DOWN
     ck(hipGetLastError());
     out.count = pairs;
-    ck(hipMemcpy(out.rows, y, pairs * sizeof(Row), hipMemcpyDeviceToHost));
+    if (direct) {
+      ck(hipStreamSynchronize(nullptr));
+    } else
+      ck(hipMemcpy(out.rows, y, pairs * sizeof(Row), hipMemcpyDeviceToHost));
   }
   void run(const Request &r, Reply &out, Row *rows) {
     check(r.tag == magic && r.model == model && r.layer >= 0 &&
@@ -250,6 +281,7 @@ struct Worker {
     ck(hipMemcpy(rows, y, outputs * sizeof(Row), hipMemcpyDeviceToHost));
   }
 };
+#ifndef HALO_IO_TEST
 int main(int argc, char **argv) try {
   check(argc == 2 || argc == 3, "usage: halo-worker CACHE_SLOTS [PRELOAD]");
   int slots = std::stoi(argv[1]);
@@ -279,7 +311,8 @@ int main(int argc, char **argv) try {
     int fd = open_stream();
     fprintf(stderr, "listening session=%d\n", session + 1);
     auto req = std::make_unique<Request[]>(batch_max);
-    auto reply = std::make_unique<BatchReply>();
+    auto storage = w.direct ? nullptr : std::make_unique<BatchReply>();
+    BatchReply *reply = w.direct ? w.response : storage.get();
     Request &r = req[0];
     uint64_t calls = 0, misses = 0;
     uint64_t hist[batch_max + 1][pairs_max + 1]{};
@@ -297,7 +330,7 @@ int main(int argc, char **argv) try {
           w.batch<true>(req.get(), n, *reply);
         else
           w.batch<false>(req.get(), n, *reply);
-        transfer(fd, reply.get(), BatchReply::bytes(reply->count), true);
+        transfer(fd, reply, BatchReply::bytes(reply->count), true);
         unsigned char uses[experts]{};
         for (int t = 0; t < n; t++)
           for (int j = 0; j < req[t].count; j++) {
@@ -344,3 +377,4 @@ int main(int argc, char **argv) try {
   fprintf(stderr, "halo: %s\n", e.what());
   return 1;
 }
+#endif

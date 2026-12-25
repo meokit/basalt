@@ -4,6 +4,8 @@ llama=${LLAMA_DIR:-$HOME/llama.cpp}
 case "$1" in
 worker)
     /opt/rocm/bin/hipcc -O3 -std=c++17 -Wl,-rpath,/opt/rocm/lib --offload-arch=gfx1151 -I"$llama/ggml/src" worker.hip -o halo-worker ;;
+io-test)
+    /opt/rocm/bin/hipcc -O3 -std=c++17 -Wl,-rpath,/opt/rocm/lib --offload-arch=gfx1151 -I"$llama/ggml/src" io_test.hip -o halo-io-test ;;
 check)
     lib="$llama/build/bin"
     g++ -O3 -std=c++17 -I"$llama/ggml/include" check.cpp -L"$lib" -Wl,-rpath,"$lib" -lggml-base -o halo-check ;;

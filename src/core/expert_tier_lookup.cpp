@@ -804,15 +804,23 @@ void ExpertTier::pump(int layer, int pieces) {
 
 int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) { return fetch_impl(layer, lk, use, nullptr); }
 
-int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start) { return fetch_impl(layer, lk, nullptr, start); }
+int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start, bool external_fetch) {
+    return fetch_impl(layer, lk, nullptr, start, external_fetch);
+}
 
-int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start) {
+int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, bool external_fetch) {
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
     if (s_.diag_tier_frozen) return 0;
     if (direct_vram_ssd_) return fetch_direct_ssd(layer, lk, use, start);
-    // with the RAM tier caching the file the bus stays with the reads and the promotions
-    if (reads_.is_open()) return 0;
+    // Keep file traffic off the critical path. With externally served misses
+    // there can be an idle link even when the file tier is open.
+    const bool borrow_link = reads_.is_open();
+    if (borrow_link) {
+        if (!external_fetch) return 0;
+        for (int i = 0; i < lk.k; ++i)
+            if (lk.reading[i]) return 0;
+    }
     const bool use_scratch = fetch_scratch_ != nullptr && fetch_scratch_banks_ > 0 && fetch_scratch_bank_bytes_ > 0;
     int np = 0, nf = 0;
     // Without scratch, only an expert that earned a permanent slot goes over the bus; with non-evicting fetch scratch,
@@ -823,6 +831,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     };
     for (int i = 0; i < lk.k; ++i)
         if (!lk.dev[i] && !lk.peer[i] && !lk.dropped[i]) ++(eligible(i) ? np : nf);
+    if (borrow_link && (np < 3 || nf > 0)) return 0;
     // Learn the PCIe-bus vs. CPU split dynamically in both single-link (one/split) and dual-link (peer) modes so the
     // machine's real PCIe bandwidth(s) and CPU memory throughput stay balanced across narrow and wide windows.
     const int win_tok = window_tokens_.load(std::memory_order_relaxed);
@@ -845,6 +854,10 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     const double link0 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link0 : 1.0;
     const double link1 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link1 : 1.0;
     int far = pc ? std::min(core::policy::adaptive_peer_bus_count(left, link0, link1), pc->scratch_free()) : 0;
+    if (borrow_link) {
+        left = 1;
+        far = 0;
+    }
     const auto earns_slot = [&](int i) -> bool {
         if (s_.admit_uses > 0 && !lk.again[i]) return false;
         if (s_.admit_margin > 0 && !looks_.empty()) {

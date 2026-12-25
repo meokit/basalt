@@ -1,8 +1,48 @@
 // src/models/deepseek41/ops_kernels_routed.cpp - KernelOps routed and shared experts: window lookup, id waits and the shared-expert graphs.
 #include "models/deepseek41/ops_kernels_internal.hpp"
 #include "models/deepseek41/halo.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
 
 namespace basalt::models::deepseek41 {
+namespace {
+struct RouteCounts {
+    const char* path = nullptr;
+    std::vector<uint64_t> counts;
+    int windows = 0;
+    bool dirty = false;
+    RouteCounts() {
+        if (const char* p = getenv("BASALT_ROUTE_COUNTS")) {
+            path = p;
+            counts.assign(40 * 384, 0);
+        }
+    }
+    ~RouteCounts() { flush(); }
+    void add(int layer, int T, int K, const int32_t* ids) {
+        if (!path) return;
+        for (int r = 0; r < T * K; ++r)
+            if (ids[r] >= 0 && layer >= 0 && layer < 40 && ids[r] < 384) {
+                ++counts[(size_t) layer * 384 + ids[r]];
+                dirty = true;
+            }
+        if (++windows % 1024 == 0) flush();
+    }
+    void flush() {
+        if (!path || !dirty) return;
+        std::string tmp = std::string(path) + ".tmp";
+        FILE* f = fopen(tmp.c_str(), "w");
+        if (!f) return;
+        for (int l = 0; l < 40; ++l)
+            for (int e = 0; e < 384; ++e)
+                if (uint64_t c = counts[(size_t) l * 384 + e]) fprintf(f, "%d %d %llu\n", l, e, (unsigned long long) c);
+        fclose(f);
+        rename(tmp.c_str(), path);
+        dirty = false;
+    }
+};
+RouteCounts& route_counts() { static RouteCounts rc; return rc; }
+}
 
 // The routed experts of a window. The tier is asked once per distinct expert of the window; each card runs what it holds
 // over every row that routed to it, the CPU does the same for the rest.
@@ -41,6 +81,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         armed.peer = peer;
     }
     await_ids(st, T * K);
+    route_counts().add(il, T, K, h_ids_);
     // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
     int32_t uniq[core::ExpertTier::kMaxK];
     int nu = 0;
@@ -70,7 +111,11 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     HaloRows halo_rows;
     if (!tier_->lookup(tl, uniq, nu, lk, err, halo_rows.mask())) return false;
     if (!halo_rows.start(m_.pack(), il, nu, T, h_ids_, uidx, h_x_, h_rows_, err)) return false;
-    const int n_fetched = tier_->fetch_rows(tl, lk, start);
+    static const bool borrow_link = [] {
+        const char* v = std::getenv("BASALT_HALO_FETCH");
+        return v && v[0] == '1' && v[1] == 0;
+    }();
+    const int n_fetched = tier_->fetch_rows(tl, lk, start, borrow_link && T == 4 && halo_rows.mask() != nullptr);
     bool cpu = false, reading = false, on_peer = false;
     for (int i = 0; i < nu; ++i) {
         cpu = cpu || (!lk.dev[i] && !lk.peer[i] && !lk.reading[i] && !lk.dropped[i]);
@@ -403,6 +448,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     }
     if (shared_out) await_ids(st, K);
     else core::window_sync::host_sync(st);
+    route_counts().add(il, 1, K, h_ids_);
     core::ExpertTier::Lookup lk;
     HaloRows halo_rows;
     if (!tier_->lookup(tl, h_ids_, K, lk, err, halo_rows.mask())) return false;

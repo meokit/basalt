@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <poll.h>
 #include <mutex>
 #include <thread>
 #endif
@@ -23,6 +24,7 @@ class HaloLink {
     halo::Request requests[halo::batch_max];
     halo::BatchReply result;
     uint64_t tokens = 0;
+    uint64_t send_ns = 0, recv_ns = 0, copy_ns = 0, bytes_out = 0, bytes_in = 0;
     halo::Reply reply;
     ~HaloLink() {
         if (fd >= 0)
@@ -58,8 +60,12 @@ class HaloLink {
         while (size) {
             auto n = send ? write(fd, p, size) : read(fd, p, size);
             if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
-                halo::check(std::chrono::steady_clock::now() < deadline, "Halo timeout");
-                std::this_thread::yield();
+                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now()).count();
+                halo::check(left > 0, "Halo timeout");
+                pollfd pfd{fd, short(send ? POLLOUT : POLLIN), 0};
+                const int r = poll(&pfd, 1, (int) left);
+                halo::check(r >= 0, "Halo poll failed");
                 continue;
             }
             halo::check(n > 0, "Halo disconnected");
@@ -113,7 +119,14 @@ class HaloRows {
         link_->seq++;
         link_->tokens += n;
         pending_ = true;
+        const bool profile = getenv("BASALT_HALO_TIMING") != nullptr;
+        const auto t0 = std::chrono::steady_clock::now();
         link_->io(link_->requests, n * sizeof(halo::Request), true);
+        if (profile) {
+            const auto t1 = std::chrono::steady_clock::now();
+            link_->send_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+            link_->bytes_out += n * sizeof(halo::Request);
+        }
     }
 #endif
   public:
@@ -175,11 +188,20 @@ class HaloRows {
                 auto &l = *link_;
                 if (mode_) {
                     auto &result = l.result;
+                    const bool profile = getenv("BASALT_HALO_TIMING") != nullptr;
+                    const auto r0 = std::chrono::steady_clock::now();
                     l.io(&result, halo::BatchReply::bytes(pairs_), false);
+                    const auto r1 = std::chrono::steady_clock::now();
                     halo::check(result.tag == halo::magic && result.seq == l.seq && result.count == uint32_t(pairs_),
                                 "invalid Halo batch");
                     for (int i = 0; i < pairs_; i++)
                         memcpy(output_ + dest_[i] * halo::dim, result.rows[i].data(), sizeof(halo::Row));
+                    if (profile) {
+                        const auto r2 = std::chrono::steady_clock::now();
+                        l.recv_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(r1 - r0).count();
+                        l.copy_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(r2 - r1).count();
+                        l.bytes_in += halo::BatchReply::bytes(pairs_);
+                    }
                     l.misses += result.misses;
                 } else {
                     auto &r = l.reply;
@@ -192,9 +214,14 @@ class HaloRows {
                     l.misses += r.misses;
                 }
                 l.total += pairs_;
-                if (l.seq == 1 || l.seq % 512 == 0)
+                if (l.seq == 1 || l.seq % 512 == 0) {
                     fprintf(stderr, "[halo] windows=%lu requests=%lu tokens=%lu experts=%lu misses=%lu\n", l.windows,
                             l.seq, l.tokens, l.total, l.misses);
+                    if (getenv("BASALT_HALO_TIMING"))
+                        fprintf(stderr, "[halo-time] seq=%lu send_ms=%.1f recv_ms=%.1f copy_ms=%.1f out_mib=%.1f in_mib=%.1f avg_pairs=%.2f\n",
+                                l.seq, l.send_ns / 1e6, l.recv_ns / 1e6, l.copy_ns / 1e6,
+                                l.bytes_out / 1048576.0, l.bytes_in / 1048576.0, l.total / (double) l.seq);
+                }
                 pending_ = false;
                 submit();
             }
