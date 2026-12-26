@@ -206,3 +206,46 @@ victim protection and promotion limits still apply. Only single-row
 windows use this threshold. Usage counters and resident experts are shared
 with later requests. A change in compute device can change rounding and
 generated text. Leave the option unset for the original policy.
+
+### Dynamic CPU/Halo placement
+
+Set `BASALT_HALO_RESIDENT` on the host to a local copy of the exact
+two-column preload list used by the worker. Unset it to retain static
+placement. Use `BASALT_HALO=mmq` and restart the host engine when changing
+the list. The worker protocol is unchanged. No driver changes are needed.
+
+For a host with 37 peer GPU homes, 90 RAM homes and 16 main GPU copies
+per layer, derive a list from the complete expert profile used by the
+engine. The main copies already have a home, so local coverage is 127.
+To reserve the first 53 ranks for the GPUs and duplicate the next 13,
+run this in tools/halo.
+
+```sh
+python3 preload.py /path/to/workload.prof --local 127 --skip 53 > hot.list
+```
+
+This also includes all 257 file homes per layer. Use the same file on
+both machines. Run `halo-worker 10800 hot.list` in the staged directory
+on the peer, and set `BASALT_HALO_RESIDENT=/path/to/hot.list` on the
+host. For the previous contiguous preload, use `--skip 114`. Recompute
+the list for a different profile or home count. Verify the engine's
+reported placements after startup. The list describes initial residency.
+Any reported worker cache miss disables optional moves for the rest
+of that engine session because the worker can evict a listed expert.
+Mandatory remote rows continue as usual.
+
+The host applies the DSX peer cost model before the optional pinned GPU
+fetch for windows up to 16 rows. For each possible number of duplicated
+CPU experts moved to Halo, minimize the larger predicted branch time.
+Ties retain more local work. Estimates depend on layer, token count and
+unique expert count. The model uses the DSX service's 80% single and 70%
+batch remote cost factors plus a separate-row transfer allowance because
+Basalt returns individual FP32 rows. This is a heuristic, not live
+timing feedback. Existing GPU assignments, file reads and pruned rows
+are excluded. Each selected expert moves with all its routed tokens.
+Top-k, route order and the sum on the main GPU stay intact. CPU and HIP
+arithmetic differ, so generated text can change.
+
+The periodic `[halo-balance]` counters count unique candidate assignments
+and moves, not token rows. Run `bash build.sh balance-test` for an offline
+CPU test of the placement policy.

@@ -120,7 +120,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     core::ExpertTier::Lookup lk;
     HaloRows halo_rows;
     if (!tier_->lookup(tl, uniq, nu, lk, err, halo_rows.mask())) return false;
-    if (!halo_rows.start(m_.pack(), il, nu, T, h_ids_, uidx, h_x_, h_rows_, err)) return false;
+    if (!halo_rows.start(*tier_, lk, m_.pack(), il, nu, T, h_ids_, uidx, h_x_, h_rows_, err)) return false;
     static const bool borrow_link = [] {
         const char* v = std::getenv("BASALT_HALO_FETCH");
         return v && v[0] == '1' && v[1] == 0;
@@ -462,7 +462,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     core::ExpertTier::Lookup lk;
     HaloRows halo_rows;
     if (!tier_->lookup(tl, h_ids_, K, lk, err, halo_rows.mask())) return false;
-    if (!halo_rows.start(m_.pack(), il, K, 1, h_ids_, nullptr, h_x_, h_rows_, err)) return false;
+    if (!halo_rows.start(*tier_, lk, m_.pack(), il, K, 1, h_ids_, nullptr, h_x_, h_rows_, err)) return false;
     const int n_fetched = tier_->fetch(tl, lk);
     bool cpu = false, reading = false, on_peer = false;
     for (int k = 0; k < K; ++k) {

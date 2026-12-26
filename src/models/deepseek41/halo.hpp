@@ -1,7 +1,7 @@
 #pragma once
 #include "models/deepseek41/pack.hpp"
 #ifdef __linux__
-#include "../../../tools/halo/wire.hpp"
+#include "../../../tools/halo/balance.hpp"
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -16,6 +16,7 @@ namespace basalt::models::deepseek41 {
 // poisons it: the next request must never consume a previous reply.
 class HaloLink {
   public:
+    uint64_t candidates = 0, moved = 0;
     int fd = -1;
     std::mutex mutex;
     std::string path;
@@ -155,15 +156,40 @@ class HaloRows {
         return false;
 #endif
     }
-    bool start(const Pack &pack, int layer, int count, int tokens, const int32_t *ids, const int *index, const float *x,
-               float *output, std::string &err) {
+    bool start(core::ExpertTier &tier, core::ExpertTier::Lookup &lk, const Pack &pack, int layer, int count,
+               int tokens, const int32_t *ids, const int *index, const float *x, float *output, std::string &err) {
 #ifdef __linux__
-        if (!mask() || !std::any_of(remote_, remote_ + count, [](bool b) { return b; }))
-            return true;
+        if (!mask()) return true;
+        static const std::string list = [] {
+            const char *path = std::getenv("BASALT_HALO_RESIDENT");
+            return std::string(path ? path : "");
+        }();
+        const bool balance = !list.empty() && mode_ && tokens <= halo::balance_tokens;
+        int cold = int(std::count(remote_, remote_ + count, true));
+        if (!balance && !cold) return true;
         static HaloLink link;
         link_ = &link;
         lock_ = std::unique_lock<std::mutex>(link.mutex);
         try {
+            if (balance && !link.misses) {
+                static const halo::Residency resident = [] {
+                    halo::Residency r;
+                    r.load(list.c_str());
+                    return r;
+                }();
+                const auto a = halo::assign(resident, layer, tokens, count, cold, lk);
+                link.candidates += a.candidates;
+                link.moved += a.moved;
+                for (int j = 0; j < a.moved; ++j) {
+                    remote_[a.index[j]] = true;
+                    tier.assign_external(lk, a.index[j]);
+                }
+                cold += a.moved;
+            }
+            if (!cold) {
+                lock_.unlock();
+                return true;
+            }
             link.connect(pack);
             link.requests[0].layer = layer;
             link.requests[0].clamp = std::max(0.f, pack.geo.clamp_exp[layer]);
@@ -217,6 +243,8 @@ class HaloRows {
                 if (l.seq == 1 || l.seq % 512 == 0) {
                     fprintf(stderr, "[halo] windows=%lu requests=%lu tokens=%lu experts=%lu misses=%lu\n", l.windows,
                             l.seq, l.tokens, l.total, l.misses);
+                    if (l.candidates)
+                        fprintf(stderr, "[halo-balance] candidates=%lu moved=%lu misses=%lu\n", l.candidates, l.moved, l.misses);
                     if (getenv("BASALT_HALO_TIMING"))
                         fprintf(stderr, "[halo-time] seq=%lu send_ms=%.1f recv_ms=%.1f copy_ms=%.1f out_mib=%.1f in_mib=%.1f avg_pairs=%.2f\n",
                                 l.seq, l.send_ns / 1e6, l.recv_ns / 1e6, l.copy_ns / 1e6,
