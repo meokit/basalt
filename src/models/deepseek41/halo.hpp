@@ -1,4 +1,5 @@
 #pragma once
+#include "halo_lookahead.hpp"
 #include "models/deepseek41/pack.hpp"
 #ifdef __linux__
 #include "../../../tools/halo/balance.hpp"
@@ -63,6 +64,7 @@ class HaloLink {
 };
 #endif
 class HaloRows {
+    int hint_ = 0;
     bool remote_[core::ExpertTier::kMaxK]{};
 #ifdef __linux__
     halo::Feedback *feedback_ = nullptr;
@@ -97,6 +99,7 @@ class HaloRows {
             }
             if (!r.count)
                 continue;
+            if (r.count < halo::top) r.ids[halo::top-1] = hint_;
             r.layer = link_->requests[0].layer;
             r.clamp = link_->requests[0].clamp;
             r.model = link_->model;
@@ -165,7 +168,7 @@ class HaloRows {
 #endif
     }
     bool start(core::ExpertTier &tier, core::ExpertTier::Lookup &lk, const Pack &pack, int layer, int count,
-               int tokens, const int32_t *ids, const int *index, const float *x, float *output, bool sum, std::string &err) {
+               int tokens, const int32_t *ids, const int *index, const float *x, float *output, bool sum, std::string &err, HaloLookahead *ahead = nullptr) {
 #ifdef __linux__
         const int enabled = configured_mode();
         if (!enabled) return true;
@@ -192,8 +195,9 @@ class HaloRows {
                     return v && !strcmp(v, "1");
                 }();
                 auto &f = link.feedback[layer][tokens - 1];
-                const auto a = halo::assign(resident, layer, tokens, count, cold, lk, adaptive ? f.offset : 0);
-                if (adaptive && a.candidates && cold + a.moved) feedback_ = &f;
+                auto a = halo::assign(resident, layer, tokens, count, cold, lk, adaptive ? f.offset : 0);
+                if (ahead) hint_ = ahead->plan(a, layer, count, lk, tier, pack, remote_);
+                if (!ahead && adaptive && a.candidates && cold + a.moved) feedback_ = &f;
                 link.candidates += a.candidates;
                 link.moved += a.moved;
                 for (int j = 0; j < a.moved; ++j) {

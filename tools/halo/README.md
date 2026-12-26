@@ -369,3 +369,21 @@ Build the host RPC benchmark with `bash build.sh latency`, then run
 `./latency PACK.basalt samples.bin` against a dedicated worker with at
 least 64 slots. It reports median, p95 and p99 for each shape and saves
 one reply in ten for comparison across variants.
+
+### Experimental single-token lookahead
+
+On Linux with DeepSeek Flash (40 layers, 5120 channels, 384 experts, top 6),
+use a matching worker, BASALT_HALO=mmq and BASALT_HALO_RESIDENT pointing
+to the worker's fixed residency list. Set BASALT_HALO_LOOKAHEAD to four
+available logical CPU IDs, e.g. `22,23,30,31` on our 9950X. Unset to disable.
+This path excludes pipeline splits, lossy routing and draft sessions.
+
+A fused router keeps the current FP32 gate and estimates the next layer
+from the same input with packed INT8 gates (~73 MiB extra per session).
+Four helpers read one predicted pinned expert in 4 KiB stripes. The unused
+last request ID can carry two 9-bit predictions for resident Halo slots.
+The worker delays these reads by 115 us after returning the current result.
+The scheduler uses estimated warm/cold costs from the 9950X and gfx1151
+pair in place of adaptive feedback for single-token steps. Both the delay
+and the cost table are hardware specific. Predictions never supply actual
+router decisions. Moving work between devices can change rounding.

@@ -42,6 +42,7 @@ inline int index_source(int il) {
 
 class LayerOps {
 public:
+    std::shared_ptr<struct HaloLookahead> lookahead;
     virtual ~LayerOps() = default;
     /// Attention of `layer` for the token at `pos`. `x` is the normed sublayer input [n_embd] (device); the result
     /// goes to `out` [n_embd] (device), after the output projection.

@@ -474,11 +474,14 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     }
     if (shared_out) await_ids(st, K);
     else core::window_sync::host_sync(st);
+#ifdef __linux__
+    if (lookahead) lookahead->wait();
+#endif
     route_counts().add(il, 1, K, h_ids_);
     core::ExpertTier::Lookup lk;
     HaloRows halo_rows;
     if (!tier_->lookup(tl, h_ids_, K, lk, err, halo_rows.mask())) return false;
-    if (!halo_rows.start(*tier_, lk, m_.pack(), il, K, 1, h_ids_, nullptr, h_x_, h_rows_, halo_sum_enabled(1), err)) return false;
+    if (!halo_rows.start(*tier_, lk, m_.pack(), il, K, 1, h_ids_, nullptr, h_x_, h_rows_, halo_sum_enabled(1), err, lookahead.get())) return false;
     const int n_fetched = tier_->fetch(tl, lk);
     bool cpu = false, reading = false, on_peer = false;
     for (int k = 0; k < K; ++k) {
@@ -723,6 +726,9 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         p2p_join && shared_out != nullptr && il + 1 < g_.n_layers && tier_->peer_for(tl + 1) == peer;
     if (!defer_peer_finish && peer && !peer->finish(nullptr, err)) return false;
     jw.raise();
+#ifdef __linux__
+    if (lookahead) lookahead->start();
+#endif
     tier_->mark_gap(st);
     tier_->pump(-1, 3);
     for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;

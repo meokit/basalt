@@ -916,3 +916,5 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
 }
 
 }  // namespace basalt::kernels
+
+#include "router_lookahead.cuh"

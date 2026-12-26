@@ -1,4 +1,5 @@
 // src/models/deepseek41/session_step.cpp - Session single-token stepping: the Engram rows, head and tail enqueue, graph run, step and rewind.
+#include "halo_lookahead.hpp"
 #include "models/deepseek41/session_internal.hpp"
 
 namespace basalt::models::deepseek41 {
@@ -178,6 +179,15 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
     ops_->stage_rows(T, normed_, row_st_);
     DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
+#ifdef __linux__
+    if (auto p = ops_->lookahead.get(); p && T == 1 && il < 39) {
+        auto pred = reinterpret_cast<int *>(p->temp + 512);
+        kernels::router_lookahead(normed_, wf(il,"ffn_gate_inp.weight"), wf(il,"exp_probs_b.bias"),
+            p->gate+il*p->stride, wf(il+1,"exp_probs_b.bias"), ra.weight_scale,
+            rlogits_, ids_, rw_, p->temp, pred, p->temp+768, st);
+        copy_words(pred, p->mapped, 6, st);
+    } else
+#endif
     router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
     if (lossy_ && lossy_->route_tail_skip() > 0)
         kernels::route_tail_skip(ids_, rw_, ra.held, T * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
@@ -286,6 +296,22 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     } end_on_first{*this};
     set_card(0);
     void* st = stream_;
+#ifdef __linux__
+    if (T == 1 && !split_ && !lossy_ && !drafter_ && !ops_->lookahead && g_.n_layers == 40 &&
+        g_.n_embd == 5120 && g_.n_expert == 384 && g_.n_used == 6) {
+        const char *cpus = getenv("BASALT_HALO_LOOKAHEAD");
+        if (cpus && *cpus && getenv("BASALT_HALO_RESIDENT") && getenv("BASALT_HALO")) {
+            try {
+                auto p = std::make_shared<HaloLookahead>();
+                p->init(cpus);
+                for (int i = 0; i < 39; ++i)
+                    kernels::pack_lookahead_gate(wf(i+1, "ffn_gate_inp.weight"), p->gate+i*p->stride, stream_);
+                p->ck(cudaStreamSynchronize(stream_));
+                ops_->lookahead = std::move(p);
+            } catch (const std::exception &e) { return fail(e.what()); }
+        }
+    }
+#endif
     if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return fail(kSkippedRows);
     if (T > 1 && !dump_dir_.empty()) return fail("deepseek41: a decode window cannot run with tensor dumps");
     if (pos > 0 && (int64_t) hist_.size() < pos)
