@@ -804,11 +804,11 @@ void ExpertTier::pump(int layer, int pieces) {
 
 int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) { return fetch_impl(layer, lk, use, nullptr); }
 
-int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start, bool external_fetch) {
+int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start, int external_fetch) {
     return fetch_impl(layer, lk, nullptr, start, external_fetch);
 }
 
-int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, bool external_fetch) {
+int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, int external_fetch) {
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
     if (s_.diag_tier_frozen) return 0;
@@ -817,7 +817,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // there can be an idle link even when the file tier is open.
     const bool borrow_link = reads_.is_open();
     if (borrow_link) {
-        if (!external_fetch) return 0;
+        if (external_fetch <= 0) return 0;
         for (int i = 0; i < lk.k; ++i)
             if (lk.reading[i]) return 0;
     }
@@ -855,7 +855,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     const double link1 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link1 : 1.0;
     int far = pc ? std::min(core::policy::adaptive_peer_bus_count(left, link0, link1), pc->scratch_free()) : 0;
     if (borrow_link) {
-        left = 1;
+        // A second transfer only pays for a sufficiently long CPU queue.
+        left = external_fetch >= 2 && np >= 5 ? 2 : 1;
         far = 0;
     }
     const auto earns_slot = [&](int i) -> bool {

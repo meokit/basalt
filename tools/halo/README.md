@@ -177,6 +177,16 @@ repeated expert assignments are covered. No stream is opened.
 
 ### Four-row pinned expert fetch
 
+`BASALT_HALO_FETCH=2` keeps the one-expert rule below and allows a
+second main GPU transfer when five or more pinned misses qualify in the
+same layer. This is experimental. Use `1` to retain the original transfer
+limit.
+
+When combining fetch and `BASALT_HALO_SUM=1`, rebuild the host with
+the fix that preserves the reply mode across mask queries. Earlier
+four-row results with both options enabled are invalid because the host
+could apply routing weights twice and read rows the worker never sent.
+
 On the host, set `BASALT_HALO_FETCH=1` alongside `BASALT_HALO=mmq` to
 allow one pinned CPU expert to run on the main GPU in a four-row window.
 When the file tier is open, this needs at least three eligible misses,

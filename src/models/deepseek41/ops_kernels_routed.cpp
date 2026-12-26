@@ -133,11 +133,11 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     HaloRows halo_rows;
     if (!tier_->lookup(tl, uniq, nu, lk, err, halo_rows.mask())) return false;
     if (!halo_rows.start(*tier_, lk, m_.pack(), il, nu, T, h_ids_, uidx, h_x_, h_rows_, halo_sum_enabled(T), err)) return false;
-    static const bool borrow_link = [] {
+    static const int fetch_limit = [] {
         const char* v = std::getenv("BASALT_HALO_FETCH");
-        return v && v[0] == '1' && v[1] == 0;
+        return v && (v[0] == '1' || v[0] == '2') && v[1] == 0 ? v[0] - '0' : 0;
     }();
-    const int n_fetched = tier_->fetch_rows(tl, lk, start, borrow_link && T == 4 && halo_rows.mask() != nullptr);
+    const int n_fetched = tier_->fetch_rows(tl, lk, start, T == 4 && halo_rows.mask() ? fetch_limit : 0);
     bool cpu = false, reading = false, on_peer = false;
     for (int i = 0; i < nu; ++i) {
         cpu = cpu || (!lk.dev[i] && !lk.peer[i] && !lk.reading[i] && !lk.dropped[i]);
