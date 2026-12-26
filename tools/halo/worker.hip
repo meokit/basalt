@@ -30,10 +30,7 @@ struct Worker {
   BatchReply *response = nullptr, *mapped_response = nullptr;
   // The mapped reply is owned by this worker. The blocking stream write
   // finishes before the next request can overwrite it.
-  bool direct = [] {
-    const char *mode = std::getenv("HALO_DIRECT");
-    return mode && std::string(mode) == "1";
-  }();
+  bool direct = false;
   block_q8_1 *quant = nullptr;
   Layer table[layers]{};
   int fd = -1;
@@ -72,6 +69,11 @@ struct Worker {
     hipDeviceProp_t prop{};
     ck(hipGetDeviceProperties(&prop, 0));
     check(prop.warpSize == 32, "wave32 required");
+    const char *mode = std::getenv("HALO_DIRECT");
+    // ROCm can append feature flags to the architecture name.
+    const std::string arch(prop.gcnArchName);
+    direct = mode ? std::string(mode) == "1"
+                  : arch.substr(0, arch.find(':')) == "gfx1151";
     ck(hipMalloc(&x, sizeof(Row)));
     ck(hipMalloc(&hidden, pairs_max * ff * sizeof(float)));
     ck(hipMalloc(&gpu_inputs, sizeof(Inputs)));
@@ -88,8 +90,8 @@ struct Worker {
     }
     ck(hipMalloc(&quant, (pairs_max * ff + 4 * ff) / 32 * sizeof(block_q8_1)));
     ck(hipMalloc(&y, pairs_max * sizeof(Row)));
-    fprintf(stderr, "ready %s slots=%zu max_bytes=%lu\n", prop.gcnArchName,
-            cache.size(), capacity * cache.size());
+    fprintf(stderr, "ready %s slots=%zu max_bytes=%lu direct=%d\n", prop.gcnArchName,
+            cache.size(), capacity * cache.size(), int(direct));
   }
   ~Worker() {
     for (auto &s : cache)

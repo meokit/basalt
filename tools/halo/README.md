@@ -160,13 +160,15 @@ Tested with the 0.10.0 Flash 1214 UD-IQ2_XXS pack, llama.cpp revision
 
 ### Mapped batch I/O on Strix Halo
 
-Set `HALO_DIRECT=1` on the HIP worker to use mapped host buffers for
-batched requests and replies. The GPU reads the packed input directly and
-writes each expert row into its final reply slot. The worker waits for the
+The HIP worker uses mapped host buffers for batched requests and replies
+by default on gfx1151. Set `HALO_DIRECT=0` to force staged copies or
+`HALO_DIRECT=1` to force mapping. Other architectures default to copies.
+Check `direct=1` in the worker startup log to confirm mapping.
+The GPU reads the packed input directly and writes each expert row into its final reply slot. The worker waits for the
 stream before transmitting and reuses the buffers after the blocking write.
 This preserves the batch wire format and arithmetic. It does not map
-memory across USB4. Unset the variable for the copy-based path. The
-single-request checker does not exercise the batch path.
+memory across USB4. The single-request checker does not exercise the
+batch path.
 
 Build with `bash build.sh io-test` and run `halo-io-test` from the staged
 model directory to compare copied and mapped results byte for byte across
