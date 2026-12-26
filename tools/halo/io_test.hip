@@ -9,7 +9,7 @@ int main() try {
   Worker w(16);
   auto req = std::make_unique<Request[]>(batch_max);
   auto ref = std::make_unique<BatchReply>();
-  int cases = 0;
+  int cases = 0, sums = 0;
   for (int layer = 0; layer < layers; ++layer) {
     for (auto mode : {batch_mmq, batch_q8, batch_fp}) {
       for (bool unique : {false, true})
@@ -43,10 +43,33 @@ int main() try {
                     mode, n);
             return 1;
           }
+          if (mode == batch_mmq) {
+            for (int t = 0; t < n; ++t) {
+              req[t].reserved = batch_sum | n;
+              req[t].weights[0] = 0.375f;
+              req[t].weights[1] = 0.125f;
+            }
+            w.batch<true>(req.get(), n, *w.response);
+            reduce_rows(req.get(), n, *w.response);
+            check(w.response->count == unsigned(n), "sum length");
+            int pos = 0;
+            for (int t = 0; t < n; ++t) {
+              for (int j = 0; j < dim; ++j) {
+                double expected = 0;
+                for (int e = 0; e < req[t].count; ++e)
+                  expected += double(ref->rows[pos + e][j]) * req[t].weights[e];
+                const double diff = std::abs(w.response->rows[t][j] - expected);
+                check(diff <= 1e-6 * (1 + std::abs(expected)), "MMQ sum mismatch");
+              }
+              pos += req[t].count;
+            }
+            ++sums;
+          }
           ++cases;
         }
     }
   }
+  printf("weighted MMQ reductions passed: %d cases\n", sums);
   printf("mapped I/O parity passed: %d cases\n", cases);
   return 0;
 } catch (const std::exception &e) {

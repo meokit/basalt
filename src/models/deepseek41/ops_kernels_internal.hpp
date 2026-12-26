@@ -278,7 +278,11 @@ public:
     core::ExpertTier* expert_tier(std::string& err) override { return ensure_tier(err) ? tier_.get() : nullptr; }
     void stage_rows(int T, const float* x, void* stream) override;
 
-    void stage_ids(int T, const int32_t* ids, void* stream) override {
+    static bool halo_sum_enabled(int tokens);
+    void stage_ids(int T, const int32_t* ids, const float* weights, void* stream) override {
+        // Borrow mapped output storage until IDs are published. HaloRows
+        // snapshots the weights before any expert can write a result.
+        if (halo_sum_enabled(T)) copy_words(weights, d_rows_, T * g_.n_used, stream);
         copy_words(ids, d_ids_host_, T * g_.n_used, stream);   // after the rows: the host goes on once all of them landed
     }
     bool routed_experts(int il, const float* x, const int32_t* ids, const float* w, float* out, void* stream,

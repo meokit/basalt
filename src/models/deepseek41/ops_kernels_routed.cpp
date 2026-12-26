@@ -54,6 +54,18 @@ struct RouteCounts {
 RouteCounts& route_counts() { static RouteCounts rc; return rc; }
 }
 
+bool KernelOps::halo_sum_enabled(int tokens) {
+#ifdef __linux__
+    static const bool enabled = [] {
+        const char *m = getenv("BASALT_HALO"), *s = getenv("BASALT_HALO_SUM");
+        return m && !strcmp(m, "mmq") && s && !strcmp(s, "1");
+    }();
+    return enabled && tokens <= halo::batch_max;
+#else
+    return false;
+#endif
+}
+
 // The routed experts of a window. The tier is asked once per distinct expert of the window; each card runs what it holds
 // over every row that routed to it, the CPU does the same for the rest.
 bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, float* shared_out, void* stream,
@@ -120,7 +132,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     core::ExpertTier::Lookup lk;
     HaloRows halo_rows;
     if (!tier_->lookup(tl, uniq, nu, lk, err, halo_rows.mask())) return false;
-    if (!halo_rows.start(*tier_, lk, m_.pack(), il, nu, T, h_ids_, uidx, h_x_, h_rows_, err)) return false;
+    if (!halo_rows.start(*tier_, lk, m_.pack(), il, nu, T, h_ids_, uidx, h_x_, h_rows_, halo_sum_enabled(T), err)) return false;
     static const bool borrow_link = [] {
         const char* v = std::getenv("BASALT_HALO_FETCH");
         return v && v[0] == '1' && v[1] == 0;
@@ -355,7 +367,8 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     for (int r = 0; r < T * K; ++r)
         rp.p[r] = (lk.dev[uidx[r]] || (p2p_direct && lk.peer[uidx[r]]))
                       ? ex_rows_ + (size_t) r * n
-                      : (lk.dropped[uidx[r]] && !halo_rows.remote(uidx[r])) ? tier_->zero_row() : d_rows_ + (size_t) r * n;
+                      : (lk.dropped[uidx[r]] && !halo_rows.remote(uidx[r])) ? tier_->zero_row()
+                      : d_rows_ + (size_t) halo_rows.output_row(r) * n;
     if (p2p_join) {
         kernels::wait_word(d_peer_join_, peer_seq, stream);
     } else if (cpu || reading || on_peer || halo_rows.active()) {
@@ -363,6 +376,10 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         jw.value = ++sc_->join_seq;
         jw.armed = true;
         kernels::wait_word(d_join_, jw.value, stream);
+    }
+    if (auto *adjusted = halo_rows.sum_weights()) {
+        put_words(adjusted, ex_scr_, T * K, stream);
+        w = static_cast<const float *>(ex_scr_);
     }
     weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
     // Run any deferred host overlap work while GPU, peer, and CPU experts are all executing concurrently.
@@ -461,7 +478,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     core::ExpertTier::Lookup lk;
     HaloRows halo_rows;
     if (!tier_->lookup(tl, h_ids_, K, lk, err, halo_rows.mask())) return false;
-    if (!halo_rows.start(*tier_, lk, m_.pack(), il, K, 1, h_ids_, nullptr, h_x_, h_rows_, err)) return false;
+    if (!halo_rows.start(*tier_, lk, m_.pack(), il, K, 1, h_ids_, nullptr, h_x_, h_rows_, halo_sum_enabled(1), err)) return false;
     const int n_fetched = tier_->fetch(tl, lk);
     bool cpu = false, reading = false, on_peer = false;
     for (int k = 0; k < K; ++k) {
@@ -670,7 +687,8 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     for (int k = 0; k < K; ++k)
         rp.p[k] = (lk.dev[k] || (p2p_direct && lk.peer[k]))
                       ? ex_rows_ + (size_t) k * g_.n_embd
-                      : (lk.dropped[k] && !halo_rows.remote(k)) ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
+                      : (lk.dropped[k] && !halo_rows.remote(k)) ? tier_->zero_row()
+                      : d_rows_ + (size_t) halo_rows.output_row(k) * g_.n_embd;
     if (p2p_join) {
         kernels::wait_word(d_peer_join_, peer_seq, stream);
     } else if (cpu || reading || on_peer || halo_rows.active()) {
@@ -678,6 +696,10 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         jw.value = ++sc_->join_seq;
         jw.armed = true;
         kernels::wait_word(d_join_, jw.value, stream);
+    }
+    if (auto *adjusted = halo_rows.sum_weights()) {
+        put_words(adjusted, ex_scr_, K, stream);
+        w = static_cast<const float *>(ex_scr_);
     }
     weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out);
     bool overlap_ok = true;

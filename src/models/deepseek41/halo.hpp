@@ -84,16 +84,17 @@ class HaloRows {
     HaloLink *link_ = nullptr;
     std::unique_lock<std::mutex> lock_;
     int row_ = 0, tokens_ = 0;
-    int dest_[halo::pairs_max], pairs_ = 0;
+    int dest_[halo::pairs_max], reply_rows_ = 0;
     uint32_t mode_ = 0;
     const int *index_ = nullptr;
     const int32_t *ids_ = nullptr;
     const float *input_ = nullptr;
     float *output_ = nullptr;
+    float weights_[halo::pairs_max];
     bool pending_ = false;
     void submit() {
         int n = 0;
-        pairs_ = 0;
+        reply_rows_ = 0;
         while (row_ < tokens_ && n < (mode_ ? halo::batch_max : 1)) {
             int t = row_++;
             auto &r = link_->requests[n];
@@ -102,9 +103,12 @@ class HaloRows {
                 int pos = t * halo::top + j;
                 if (!remote_[index_ ? index_[pos] : pos])
                     continue;
-                dest_[pairs_++] = pos;
+                const bool sum = mode_ == halo::batch_sum;
+                if (!sum || !r.count) dest_[reply_rows_++] = pos;
                 r.ids[r.count] = ids_[pos];
-                r.weights[r.count++] = 1.f;
+                r.weights[r.count] = sum ? weights_[pos] : 1.f;
+                if (sum) weights_[pos] = r.count ? 0.f : 1.f;
+                ++r.count;
             }
             if (!r.count)
                 continue;
@@ -113,6 +117,7 @@ class HaloRows {
             r.model = link_->model;
             r.seq = link_->seq + 1;
             memcpy(r.x.data(), input_ + t * halo::dim, sizeof(r.x));
+            link_->total += r.count;
             n++;
         }
         if (!n)
@@ -151,6 +156,20 @@ class HaloRows {
         return nullptr;
     }
     bool remote(int i) const { return remote_[i]; }
+    // A zero-weight lane must still point at a valid, finite row.
+    // The tier zero row only exists when lossy routing is enabled.
+    int output_row(int pos) const {
+#ifdef __linux__
+        if (mode_ == halo::batch_sum && weights_[pos] == 0.f) return dest_[0];
+#endif
+        return pos;
+    }
+    const float *sum_weights() const {
+#ifdef __linux__
+        if (mode_ == halo::batch_sum) return weights_;
+#endif
+        return nullptr;
+    }
     bool active() const {
 #ifdef __linux__
         return pending_;
@@ -159,7 +178,7 @@ class HaloRows {
 #endif
     }
     bool start(core::ExpertTier &tier, core::ExpertTier::Lookup &lk, const Pack &pack, int layer, int count,
-               int tokens, const int32_t *ids, const int *index, const float *x, float *output, std::string &err) {
+               int tokens, const int32_t *ids, const int *index, const float *x, float *output, bool sum, std::string &err) {
 #ifdef __linux__
         if (!mask()) return true;
         static const std::string list = [] {
@@ -199,6 +218,20 @@ class HaloRows {
                 return true;
             }
             link.connect(pack);
+            if (sum) {
+                for (int t = 0; t < tokens; ++t) {
+                    int hits = 0;
+                    for (int j = 0; j < halo::top; ++j) {
+                        const int pos = t * halo::top + j;
+                        hits += remote_[index ? index[pos] : pos];
+                    }
+                    if (hits > 1) {
+                        mode_ = halo::batch_sum;
+                        memcpy(weights_, output, tokens * halo::top * sizeof(float));
+                        break;
+                    }
+                }
+            }
             link.requests[0].layer = layer;
             link.requests[0].clamp = std::max(0.f, pack.geo.clamp_exp[layer]);
             ids_ = ids;
@@ -249,17 +282,17 @@ class HaloRows {
                     auto &result = l.result;
                     const bool profile = getenv("BASALT_HALO_TIMING") != nullptr;
                     const auto r0 = std::chrono::steady_clock::now();
-                    l.io(&result, halo::BatchReply::bytes(pairs_), false);
+                    l.io(&result, halo::BatchReply::bytes(reply_rows_), false);
                     const auto r1 = std::chrono::steady_clock::now();
-                    halo::check(result.tag == halo::magic && result.seq == l.seq && result.count == uint32_t(pairs_),
+                    halo::check(result.tag == halo::magic && result.seq == l.seq && result.count == uint32_t(reply_rows_),
                                 "invalid Halo batch");
-                    for (int i = 0; i < pairs_; i++)
+                    for (int i = 0; i < reply_rows_; i++)
                         memcpy(output_ + dest_[i] * halo::dim, result.rows[i].data(), sizeof(halo::Row));
                     if (profile) {
                         const auto r2 = std::chrono::steady_clock::now();
                         l.recv_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(r1 - r0).count();
                         l.copy_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(r2 - r1).count();
-                        l.bytes_in += halo::BatchReply::bytes(pairs_);
+                        l.bytes_in += halo::BatchReply::bytes(reply_rows_);
                     }
                     l.misses += result.misses;
                 } else {
@@ -268,11 +301,10 @@ class HaloRows {
                     halo::check(r.tag == halo::magic && r.seq == l.seq && r.reserved == halo::separate,
                                 "invalid Halo reply");
                     memcpy(output_ + dest_[0] * halo::dim, r.y.data(), sizeof(r.y));
-                    for (int i = 1; i < pairs_; i++)
+                    for (int i = 1; i < reply_rows_; i++)
                         l.io(output_ + dest_[i] * halo::dim, sizeof(r.y), false);
                     l.misses += r.misses;
                 }
-                l.total += pairs_;
                 if (l.seq == 1 || l.seq % 512 == 0) {
                     fprintf(stderr, "[halo] windows=%lu requests=%lu tokens=%lu experts=%lu misses=%lu\n", l.windows,
                             l.seq, l.tokens, l.total, l.misses);

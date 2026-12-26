@@ -80,7 +80,7 @@ the new request types. The worker selects the path from each request.
 | mmq | up to 32 active tokens per transfer | Q8_1 grouped MMQ for repeated experts |
 
 The batch frame contains only tokens with remote work. Each token names
-1–6 experts. The response is one contiguous collection of unweighted
+1–6 experts. By default the response is one contiguous collection of unweighted
 rows in token-major order. Reserve at least as many worker slots as
 active pairs (192 covers the largest frame). With `BASALT_HALO=mmq` the worker groups pairs
 by expert within a layer and a frame. Each wave processes one output row
@@ -266,3 +266,27 @@ Every 16 samples the controller adjusts by at most five percentage
 points within [-25, +30] of the initial factor. It ignores the first
 8 microseconds and clips excess delay at 160 microseconds. Look for
 `[halo-adapt]` every 64 samples per bucket. State resets at engine exit.
+
+### Weighted MMQ replies
+
+Rebuild both endpoints before setting `BASALT_HALO=mmq BASALT_HALO_SUM=1`
+on the CUDA host. The option defaults to off. Windows of up to 32 tokens
+use a compact reply when at least one token routes to multiple Halo
+experts. The host publishes FP32 routing weights before the token IDs.
+The worker runs the ordinary MMQ path, then its CPU weights and sums
+the FP32 results in place. It returns one 20 KiB row per active token.
+CUDA counts that row once and assigns zero weight to the other remote
+lanes. All local expert weights stay unchanged. Summation order differs,
+so text generation can diverge. Larger windows and windows with no
+repeated destination token keep separate replies.
+
+Use `BASALT_HALO_TIMING=1` to compare inbound bytes and host receive
+time. Receive time includes waiting for the worker. It does not measure
+USB4 latency alone. Run `bash build.sh balance-test` for CPU compaction
+tests and `bash build.sh io-test` followed by `halo-io-test` from the
+staged model directory for real HIP output comparisons.
+
+For a CUDA host with GFNI and AVX-512 VBMI such as the 9950X, configure
+the native build with `-DBASALT_IQ_GFNI=ON` to use the existing GFNI
+sign decoder. Keep that option off for binaries deployed to CPUs without
+GFNI. It is independent of the worker and reply format.

@@ -1,5 +1,6 @@
 #include "balance.hpp"
 #include <cstdio>
+#include <memory>
 
 using namespace halo;
 struct Jobs {
@@ -10,6 +11,27 @@ struct Jobs {
 };
 
 int main() try {
+  auto req = std::make_unique<Request[]>(batch_max);
+  auto reply = std::make_unique<BatchReply>();
+  for (int n : {1, 4, batch_max}) {
+    int rows = 0;
+    for (int t = 0; t < n; ++t) {
+      req[t].count = n == 1 ? top : t % top + 1;
+      for (int j = 0; j < req[t].count; ++j) {
+        req[t].weights[j] = (j + 1) / 8.f;
+        reply->rows[rows++].fill(float(10 * t + j));
+      }
+    }
+    reply->count = rows;
+    reduce_rows(req.get(), n, *reply);
+    check(int(reply->count) == n, "wrong sum length");
+    for (int t = 0; t < n; ++t) {
+      float expected = 0;
+      for (int j = 0; j < req[t].count; ++j)
+        expected += (10 * t + j) * req[t].weights[j];
+      for (float v : reply->rows[t]) check(v == expected, "wrong sum");
+    }
+  }
   Feedback f;
   for (int i = 0; i < 160; ++i) f.observe(f.cpu_first() ? 2 : 300);
   check(f.offset == -25, "slow CPU");

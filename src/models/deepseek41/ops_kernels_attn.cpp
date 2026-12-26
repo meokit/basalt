@@ -372,7 +372,7 @@ bool KernelOps::routed_experts(int il, const float* x, const int32_t* ids, const
                     std::string& err) {
     if (!ensure_tier(err)) return false;
     stage_rows(1, x, stream);
-    stage_ids(1, ids, stream);
+    stage_ids(1, ids, w, stream);
     return routed_experts_staged(il, x, ids, w, out, stream, err);
 }
 

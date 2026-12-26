@@ -154,7 +154,8 @@ struct Worker {
     const auto &l = table[first.layer];
     int off = 2 * blocks * block(l.gu);
     int pairs = 0, tiles = 0, widest = 0;
-    const bool group = Q && n > 1 && (first.reserved & ~255u) == batch_mmq;
+    const bool sum = (first.reserved & ~255u) == batch_sum;
+    const bool group = Q && n > 1 && (sum || (first.reserved & ~255u) == batch_mmq);
     uint8_t index[experts]{};
 
     for (int t = 0; t < n; t++) {
@@ -166,7 +167,7 @@ struct Worker {
             "invalid batch");
       host.x[t] = r.x;
       for (int e = 0; e < r.count; e++) {
-        check(r.weights[e] == 1.f, "batch requires unweighted rows");
+        check(sum ? std::isfinite(r.weights[e]) : r.weights[e] == 1.f, "invalid batch weight");
         check(size_t(pairs) < cache.size(), "cache smaller than active batch");
         int id = r.ids[e];
         check(id >= 0 && id < experts, "expert id");
@@ -346,6 +347,7 @@ int main(int argc, char **argv) try {
           w.batch<true>(req.get(), n, *reply);
         else
           w.batch<false>(req.get(), n, *reply);
+        if ((r.reserved & ~255u) == batch_sum) reduce_rows(req.get(), n, *reply);
         transfer(fd, reply, BatchReply::bytes(reply->count), true);
         unsigned char uses[experts]{};
         for (int t = 0; t < n; t++)
