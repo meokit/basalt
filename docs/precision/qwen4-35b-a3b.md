@@ -137,10 +137,16 @@ over another mix of text.
 
 ### Activations
 
-Decode windows feed the experts on a card 16-bit activations (the tensor-core tiles, the main card's and a peer's), and the
-experts the CPU computes 8-bit activations (q8_1, one scale per 32 values), as does the main card's share beside a peer or a
-layer split while experts spill: the two measure the same over the whole suite (KLD 0.0713 with 8-bit, 0.0708 with 16-bit,
-top-1 about 93.65% for both). Quantizing them to FP4 as well (W4A4, calibrated per-layer scales)
+On the NVFP4 decode path, when the peers use 16-bit tensor-core tiles, the primary GPU uses them too.
+CPU experts still use q8_1 (one scale per 32 values). With a layer split or peers without tile support,
+the primary can still use q8_1 when experts spill.
+
+On the paired BF16 smoke slice (21 conversations, 13,288 assistant rows, INT8 KV, two GPUs, 6,000 primary
+experts), changing only the primary from q8_1 to 16-bit raised mean KLD by 0.00283 ± 0.00145 and top-1
+agreement by 0.31 ± 0.14 percentage points (paired bootstrap standard errors). The PPL ratio went from
+1.0419 ± 0.0104 to 1.0432 ± 0.0113. The KLD change exceeds one paired standard error.
+
+Quantizing activations to FP4 as well (W4A4, calibrated per-layer scales)
 raised KLD over the whole suite from 0.0718 to 0.1074 and lowered top-1 from 93.62% to 92.08%, most of it on chat and
 multilingual, so decode keeps A16. Prompt reads of 1,024 tokens or more run the experts as FP4 products, which costs nothing
 measurable on the short kinds; on the long conversations' prompt reads it is KLD 0.0611 against 0.0537 with 16-bit
