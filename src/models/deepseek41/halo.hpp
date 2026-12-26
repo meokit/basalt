@@ -138,7 +138,7 @@ class HaloRows {
     }
 #endif
   public:
-    bool *mask() {
+    static int configured_mode() {
 #ifdef __linux__
         static const int enabled = [] {
             const char *v = getenv("BASALT_HALO");
@@ -149,12 +149,14 @@ class HaloRows {
                 return 2;
             return v && !strcmp(v, "1") ? 1 : 0;
         }();
-        mode_ = enabled == 4 ? halo::batch_mmq : enabled == 3 ? halo::batch_q8 : enabled == 2 ? halo::batch_fp : 0;
-        if (enabled)
-            return remote_;
+        return enabled;
+#else
+        return 0;
 #endif
-        return nullptr;
     }
+    // Lookup and fetch consult the same mask before and after submit.
+    // A query must never change an in-flight weighted reply to MMQ.
+    bool *mask() { return configured_mode() ? remote_ : nullptr; }
     bool remote(int i) const { return remote_[i]; }
     // A zero-weight lane must still point at a valid, finite row.
     // The tier zero row only exists when lossy routing is enabled.
@@ -180,7 +182,9 @@ class HaloRows {
     bool start(core::ExpertTier &tier, core::ExpertTier::Lookup &lk, const Pack &pack, int layer, int count,
                int tokens, const int32_t *ids, const int *index, const float *x, float *output, bool sum, std::string &err) {
 #ifdef __linux__
-        if (!mask()) return true;
+        const int enabled = configured_mode();
+        if (!enabled) return true;
+        mode_ = enabled == 4 ? halo::batch_mmq : enabled == 3 ? halo::batch_q8 : enabled == 2 ? halo::batch_fp : 0;
         static const std::string list = [] {
             const char *path = std::getenv("BASALT_HALO_RESIDENT");
             return std::string(path ? path : "");
