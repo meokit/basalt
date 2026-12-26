@@ -335,3 +335,35 @@ each dot product. This applies to both fused and standalone gate kernels.
 MMQ frames with shared experts keep their grouped kernel. The staged
 path remains the reference for the bytewise I/O test, which also covers
 three distinct experts per token to exercise the standalone kernel.
+
+### Bounded USB4 polling and experimental workers
+
+The host accepts `BASALT_HALO_POLL_US=600` to spin on nonblocking reads
+for at most 600 microseconds per response before sleeping in poll.
+The worker accepts `HALO_POLL_US=600` after a reply. Both default to
+zero and are capped at 2000. They poll driver events, not remote memory.
+Increased CPU use may outweigh the benefit. Keep the usual HIP kernels
+for the default worker.
+
+To build the optional USB4 ring backend, point STRIX_RDMA_DIR at the
+[strix-rdma checkout](https://github.com/meokit/strix-rdma/tree/fix/stream-iter-accounting)
+and run `bash build.sh worker-dma`. Use `HALO_DIRECT=1 HALO_DMA=1` on
+the worker only. Apply the iterator accounting patch on both machines
+first. The host must send each batch as one write, with full non-final
+frames. A fragmented request fails closed. RX remains posted to the
+application until computation completes. Wraparound and reduced replies
+use staging as needed. The experimental DMA worker may regress wide
+requests. Leave HALO_DMA unset for stream I/O.
+
+`HALO_PERSIST=1` selects a cooperative wave32 grid for mapped Q8 MMVQ
+with at most four pairs, without reuse or paired projections. It cannot
+be combined with HALO_DMA. Cache misses and other paths stop the grid.
+Use `bash build.sh resident-test` and run resident-test from the staged
+expert directory to compare output bytes and time against ordinary
+launches. The resident grid was slower with real expert matrices on the
+test APU. Do not size it to the theoretical occupancy limit.
+
+Build the host RPC benchmark with `bash build.sh latency`, then run
+`./latency PACK.basalt samples.bin` against a dedicated worker with at
+least 64 slots. It reports median, p95 and p99 for each shape and saves
+one reply in ten for comparison across variants.

@@ -1,4 +1,6 @@
 #include "mmq.hpp"
+#include "persistent.hpp"
+#include "stream.hpp"
 #include <algorithm>
 #include <fstream>
 #include <list>
@@ -26,6 +28,13 @@ struct Slot {
   Byte *gpu = nullptr;
 };
 struct Worker {
+  Resident resident;
+#ifdef HALO_ZC
+  Ring *ring = nullptr;
+  bool tx_direct = false;
+#endif
+  bool persist =
+      getenv("HALO_PERSIST") && std::string(getenv("HALO_PERSIST")) == "1";
   Inputs staging{}, *mapped = nullptr, *alias = nullptr, *gpu_inputs = nullptr;
   BatchReply *response = nullptr, *mapped_response = nullptr;
   // The mapped reply is owned by this worker. The blocking stream write
@@ -97,6 +106,7 @@ struct Worker {
             cache.size(), capacity * cache.size(), int(direct), int(paired));
   }
   ~Worker() {
+    resident.stop();
     for (auto &s : cache)
       if (s.data)
         (void)hipHostFree(s.data);
@@ -121,6 +131,7 @@ struct Worker {
     lru.splice(lru.end(), lru, victim->order);
     if (victim->key == key)
       return victim->gpu;
+    resident.stop();
     ++misses;
     size_t bytes = table[layer].size;
     if (victim->bytes != bytes) {
@@ -173,7 +184,10 @@ struct Worker {
                 r.count >= 1 && r.count <= top && r.clamp == first.clamp &&
                 std::isfinite(r.clamp) && r.clamp >= 0,
             "invalid batch");
-      host.x[t] = r.x;
+#ifdef HALO_ZC
+      if (!ring || !ring->input)
+#endif
+        host.x[t] = r.x;
       for (int e = 0; e < r.count; e++) {
         check(sum ? std::isfinite(r.weights[e]) : r.weights[e] == 1.f, "invalid batch weight");
         check(size_t(pairs) < cache.size(), "cache smaller than active batch");
@@ -195,6 +209,21 @@ struct Worker {
       }
     }
     const bool reuse = group && tiles < pairs;
+#ifdef HALO_ZC
+    if (ring) {
+      float *tx = sum ? nullptr : ring->output(BatchReply::bytes(pairs));
+      tx_direct = tx != nullptr;
+      if (tx)
+        result = tx;
+    }
+#endif
+    if (persist && direct && Q && !reuse && pairs <= 4 && !paired) {
+      resident.execute(device, quant, result, n, pairs, l.gu, l.d, off,
+                       first.clamp);
+      out.count = pairs;
+      return;
+    }
+    resident.stop();
     // The input and output quantizations must not alias within fused_gu.
     const bool fuse = direct && Q && !reuse && pairs <= 4;
     auto *hq = fuse ? quant + pairs_max * ff / 32 : quant;
@@ -209,7 +238,12 @@ struct Worker {
       ck(hipMemcpy(device, &host, offsetof(Inputs, x) + n * sizeof(Row),
                    hipMemcpyHostToDevice));
     HALO_MARK(1);
-    if constexpr (Q)
+#ifdef HALO_ZC
+    if (ring && ring->input)
+      quantize_dma<<<n * dim / 128, 128>>>(ring->input, quant);
+    else
+#endif
+        if constexpr (Q)
       quantize<<<n * dim / 128, 128>>>(
           reinterpret_cast<const float *>(device->x), quant);
     HALO_MARK(2);
@@ -272,6 +306,7 @@ struct Worker {
       ck(hipMemcpy(out.rows, y, pairs * sizeof(Row), hipMemcpyDeviceToHost));
   }
   void run(const Request &r, Reply &out, Row *rows) {
+    resident.stop();
     check(r.tag == magic && r.model == model && r.layer >= 0 &&
               r.layer < layers && r.count >= 1 && r.count <= top &&
               std::isfinite(r.clamp) && r.clamp >= 0,
@@ -346,6 +381,21 @@ int main(int argc, char **argv) try {
   check(sessions >= 1 && sessions <= 64, "HALO_SESSIONS outside 1..64");
   for (int session = 0; session < sessions; session++) {
     int fd = open_stream();
+    unsigned spin = 0;
+    if (const char *v = getenv("HALO_POLL_US"))
+      spin = std::min(2000ul, std::stoul(v));
+#ifdef HALO_ZC
+    std::unique_ptr<Ring> dma;
+    if (getenv("HALO_DMA") && std::string(getenv("HALO_DMA")) == "1") {
+      check(w.direct && !w.persist,
+            "DMA requires direct worker without resident grid");
+      dma = std::make_unique<Ring>(fd, spin);
+      w.ring = dma.get();
+    }
+#else
+    check(!getenv("HALO_DMA") || std::string(getenv("HALO_DMA")) != "1",
+          "rebuild with worker-dma");
+#endif
     fprintf(stderr, "listening session=%d\n", session + 1);
     auto req = std::make_unique<Request[]>(batch_max);
     auto storage = w.direct ? nullptr : std::make_unique<BatchReply>();
@@ -353,14 +403,45 @@ int main(int argc, char **argv) try {
     Request &r = req[0];
     uint64_t calls = 0, misses = 0;
     uint64_t hist[batch_max + 1][pairs_max + 1]{};
-    while (transfer(fd, &r, sizeof(r), false)) {
+    auto receive = [&]() {
+#ifdef HALO_ZC
+      if (dma)
+        return dma->receive(req.get());
+#endif
+      if (w.resident.running) {
+        pollfd p{fd, POLLIN, 0};
+        if (poll(&p, 1, 2) <= 0)
+          w.resident.stop();
+      }
+      if (spin && calls) {
+        using Clock = std::chrono::steady_clock;
+        auto end = Clock::now() + std::chrono::microseconds(spin);
+        pollfd p{fd, POLLIN, 0};
+        while (poll(&p, 1, 0) == 0 && Clock::now() < end)
+          __builtin_ia32_pause();
+      }
+      if (!transfer(fd, &r, sizeof(r), false))
+        return false;
+      const int n = r.reserved & 255;
+      if (batched(r.reserved) && n > 1 && n <= batch_max)
+        check(transfer(fd, req.get() + 1, (n - 1) * sizeof(Request), false),
+              "incomplete batch");
+      return true;
+    };
+    auto send = [&](void *data, size_t bytes, bool rows = false) {
+#ifdef HALO_ZC
+      if (dma) {
+        dma->send(data, bytes, rows && w.tx_direct);
+        return;
+      }
+#endif
+      transfer(fd, data, bytes, true);
+    };
+    while (receive()) {
       if (batched(r.reserved)) {
         int n = r.reserved & 255;
         check(n >= 1 && n <= batch_max && r.layer >= 0 && r.layer < layers,
               "batch bounds");
-        if (n > 1)
-          check(transfer(fd, req.get() + 1, (n - 1) * sizeof(Request), false),
-                "incomplete batch");
         reply->seq = r.seq;
         reply->misses = 0;
         if ((r.reserved & ~255u) != batch_fp)
@@ -368,7 +449,7 @@ int main(int argc, char **argv) try {
         else
           w.batch<false>(req.get(), n, *reply);
         if ((r.reserved & ~255u) == batch_sum) reduce_rows(req.get(), n, *reply);
-        transfer(fd, reply, BatchReply::bytes(reply->count), true);
+        send(reply, BatchReply::bytes(reply->count), true);
         unsigned char uses[experts]{};
         for (int t = 0; t < n; t++)
           for (int j = 0; j < req[t].count; j++) {
@@ -389,14 +470,19 @@ int main(int argc, char **argv) try {
       Row rows[top];
       w.run(r, out, rows);
       out.y = rows[0];
-      transfer(fd, &out, sizeof(out), true);
+      send(&out, sizeof(out));
       if (r.reserved == separate && r.count > 1)
-        transfer(fd, rows + 1, (r.count - 1) * sizeof(Row), true);
+        send(rows + 1, (r.count - 1) * sizeof(Row));
       calls++;
       misses += out.misses;
       if (calls % 256 == 0)
         fprintf(stderr, "calls=%lu misses=%lu\n", calls, misses);
     }
+    w.resident.stop();
+#ifdef HALO_ZC
+    w.ring=nullptr;
+    dma.reset();
+#endif
     close(fd);
     for (int n = 1; n <= batch_max; n++)
       if (hist[n][0]) {

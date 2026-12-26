@@ -2,6 +2,10 @@
 set -eu
 llama=${LLAMA_DIR:-$HOME/llama.cpp}
 case "$1" in
+latency) "${CXX:-c++}" -std=c++17 -O3 latency.cpp -o latency ;;
+resident-test) /opt/rocm/bin/hipcc -O3 -std=c++17 -Wl,-rpath,/opt/rocm/lib --offload-arch=gfx1151 -I"$llama/ggml/src" resident_test.hip -o resident-test ;;
+worker-dma)
+    /opt/rocm/bin/hipcc -O3 -std=c++17 -Wl,-rpath,/opt/rocm/lib --offload-arch=gfx1151 -DHALO_ZC -I"${STRIX_RDMA_DIR:-$HOME/repos/dsx-usb4/strix-rdma}/tools/pingpong" -I"$llama/ggml/src" worker.hip -o halo-worker ;;
 worker)
     /opt/rocm/bin/hipcc -O3 -std=c++17 -Wl,-rpath,/opt/rocm/lib --offload-arch=gfx1151 -I"$llama/ggml/src" worker.hip -o halo-worker ;;
 balance-test)

@@ -2,6 +2,7 @@
 #include "models/deepseek41/pack.hpp"
 #ifdef __linux__
 #include "../../../tools/halo/balance.hpp"
+#include "../../../tools/halo/host_io.hpp"
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -57,23 +58,7 @@ class HaloLink {
         halo::check(fd >= 0, "cannot open Halo stream");
     }
     void io(void *buf, size_t size, bool send) {
-        auto p = static_cast<char *>(buf);
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (size) {
-            auto n = send ? write(fd, p, size) : read(fd, p, size);
-            if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
-                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    deadline - std::chrono::steady_clock::now()).count();
-                halo::check(left > 0, "Halo timeout");
-                pollfd pfd{fd, short(send ? POLLOUT : POLLIN), 0};
-                const int r = poll(&pfd, 1, (int) left);
-                halo::check(r >= 0, "Halo poll failed");
-                continue;
-            }
-            halo::check(n > 0, "Halo disconnected");
-            p += n;
-            size -= n;
-        }
+        halo::host_io(fd, buf, size, send);
     }
 };
 #endif
