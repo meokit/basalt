@@ -16,6 +16,7 @@ namespace basalt::models::deepseek41 {
 // poisons it: the next request must never consume a previous reply.
 class HaloLink {
   public:
+    halo::Feedback feedback[halo::layers][halo::balance_tokens]{};
     uint64_t candidates = 0, moved = 0;
     int fd = -1;
     std::mutex mutex;
@@ -79,6 +80,7 @@ class HaloLink {
 class HaloRows {
     bool remote_[core::ExpertTier::kMaxK]{};
 #ifdef __linux__
+    halo::Feedback *feedback_ = nullptr;
     HaloLink *link_ = nullptr;
     std::unique_lock<std::mutex> lock_;
     int row_ = 0, tokens_ = 0;
@@ -177,7 +179,13 @@ class HaloRows {
                     r.load(list.c_str());
                     return r;
                 }();
-                const auto a = halo::assign(resident, layer, tokens, count, cold, lk);
+                static const bool adaptive = [] {
+                    const char *v = getenv("BASALT_HALO_ADAPT");
+                    return v && !strcmp(v, "1");
+                }();
+                auto &f = link.feedback[layer][tokens - 1];
+                const auto a = halo::assign(resident, layer, tokens, count, cold, lk, adaptive ? f.offset : 0);
+                if (adaptive && a.candidates && cold + a.moved) feedback_ = &f;
                 link.candidates += a.candidates;
                 link.moved += a.moved;
                 for (int j = 0; j < a.moved; ++j) {
@@ -205,6 +213,31 @@ class HaloRows {
             return false;
         }
 #endif
+        return true;
+    }
+    template<class Join>
+    bool finish_both(bool cpu, Join &join, std::string &err) {
+#ifdef __linux__
+        if (feedback_ && cpu) {
+            using Clock = std::chrono::steady_clock;
+            const bool first = feedback_->cpu_first();
+            if (first) join.now();
+            else if (!finish(err)) return false;
+            const auto t = Clock::now();
+            if (!first) join.now();
+            else if (!finish(err)) return false;
+            const int tail = int(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t).count());
+            if (!link_->misses) {
+                feedback_->observe(tail);
+                if (feedback_->samples % 64 == 0)
+                    fprintf(stderr, "[halo-adapt] layer=%d tokens=%d samples=%d offset=%d\n",
+                            int(link_->requests[0].layer), tokens_, feedback_->samples, feedback_->offset);
+            }
+            return true;
+        }
+#endif
+        if (!finish(err)) return false;
+        if (cpu) join.now();
         return true;
     }
     bool finish(std::string &err) {

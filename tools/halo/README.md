@@ -249,3 +249,20 @@ arithmetic differ, so generated text can change.
 The periodic `[halo-balance]` counters count unique candidate assignments
 and moves, not token rows. Run `bash build.sh balance-test` for an offline
 CPU test of the placement policy.
+
+### Experimental feedback
+
+Set `BASALT_HALO_ADAPT=1` together with a matching `BASALT_HALO_RESIDENT`
+manifest to adjust the relative Halo cost. The default keeps the fixed
+DSX factors. Each layer and window width tracks its own state in memory.
+On eligible windows with work on both branches, the host alternates
+join order and times only the second join. A longer CPU tail lowers
+the predicted relative cost of Halo, allowing more moves. A longer Halo
+tail raises it. The Halo tail includes receiving and copying the reply,
+so this measures host-visible delay and can overestimate GPU latency.
+Alternating the order can also delay draining a ready reply.
+
+Every 16 samples the controller adjusts by at most five percentage
+points within [-25, +30] of the initial factor. It ignores the first
+8 microseconds and clips excess delay at 160 microseconds. Look for
+`[halo-adapt]` every 64 samples per bucket. State resets at engine exit.

@@ -375,8 +375,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         overlap_ok = fn(ctx);
     }
     // the CPU's share ran while the GPU works; its rows land in their rows
-    if (!halo_rows.finish(err)) return false;
-    if (cpu) join.now();
+    if (!halo_rows.finish_both(cpu, join, err)) return false;
     if (reading) {
         if (!tier_->run_reading_cpu(tl, h_x_, lk, start, tok, row, h_rows_, err)) return false;
     }
@@ -690,8 +689,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         overlap_ok = fn(ctx);
     }
     // the CPU's share ran while the GPU works; its rows land in the router index's row
-    if (!halo_rows.finish(err)) return false;
-    if (cpu) join.now();
+    if (!halo_rows.finish_both(cpu, join, err)) return false;
     if (reading) {
         if (!tier_->run_reading_cpu(tl, h_x_, lk, nullptr, nullptr, nullptr, h_rows_, err)) return false;
     }

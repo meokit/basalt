@@ -10,6 +10,13 @@ struct Jobs {
 };
 
 int main() try {
+  Feedback f;
+  for (int i = 0; i < 160; ++i) f.observe(f.cpu_first() ? 2 : 300);
+  check(f.offset == -25, "slow CPU");
+  for (int i = 0; i < 192; ++i) f.observe(f.cpu_first() ? 200 : 0);
+  check(f.offset == 30, "slow Halo");
+  for (int i = 0; i < 16; ++i) f.observe(7);
+  check(f.offset == 30, "deadband");
   int cases = 0;
   for (int l : {0, 19, 20, 39})
     for (int t : {1, 2, 3, 4, 5, 6, 8, balance_tokens})

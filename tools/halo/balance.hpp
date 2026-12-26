@@ -27,6 +27,21 @@ inline int move_count(int layer, int tokens, int local, int cold, int shared,
   return best;
 }
 
+// Alternate which branch joins first. Only the tail of the second
+// branch is evidence of imbalance. Ignore tiny tails and cap outliers.
+struct Feedback {
+  int samples = 0, offset = 0, sum = 0;
+  bool cpu_first() const { return samples % 2 != 0; }
+  void observe(int tail_us) {
+    const int excess = std::clamp(tail_us - 8, 0, 160);
+    sum += cpu_first() ? excess : -excess;
+    if (++samples % 16 == 0) {
+      offset = std::clamp(offset + std::clamp(sum / 64, -5, 5), -25, 30);
+      sum = 0;
+    }
+  }
+};
+
 struct Residency {
   std::array<std::bitset<experts>, layers> flags{};
   void load(const char *path) {
@@ -53,7 +68,7 @@ struct Assignment {
 
 template <class Lookup>
 Assignment assign(const Residency &resident, int layer, int tokens, int count,
-                  int cold, const Lookup &lk) {
+                  int cold, const Lookup &lk, int offset = 0) {
   check(layer >= 0 && layer < layers && tokens >= 1 && tokens <= balance_tokens &&
             count >= 0 && count <= tokens * top,
         "invalid Halo balance geometry");
@@ -69,7 +84,7 @@ Assignment assign(const Residency &resident, int layer, int tokens, int count,
       a.index[a.candidates++] = i;
   }
   a.moved = move_count(layer, tokens, local, cold, a.candidates,
-                       tokens == 1 ? 80 : 70);
+                       (tokens == 1 ? 80 : 70) + offset);
   return a;
 }
 } // namespace halo
