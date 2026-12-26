@@ -11,6 +11,9 @@ static void ck(hipError_t e) {
   if (e != hipSuccess)
     throw std::runtime_error(hipGetErrorString(e));
 }
+#ifndef HALO_MARK
+#define HALO_MARK(i) ((void)0)
+#endif
 struct Layer {
   int gu, d;
   uint64_t offset, size;
@@ -196,12 +199,15 @@ struct Worker {
     // decode batch tail on gfx1151. Quantization keeps its own grid.
     const int waves = direct && Q && n <= 4 ? 2 : 4;
     static_assert(ff % 4 == 0 && dim % 4 == 0);
+    HALO_MARK(0);
     if (!direct)
       ck(hipMemcpy(device, &host, offsetof(Inputs, x) + n * sizeof(Row),
                    hipMemcpyHostToDevice));
+    HALO_MARK(1);
     if constexpr (Q)
       quantize<<<n * dim / 128, 128>>>(
           reinterpret_cast<const float *>(device->x), quant);
+    HALO_MARK(2);
 #define GU(t)                                                                  \
   case t:                                                                      \
     if (fuse)                                                                  \
@@ -222,9 +228,11 @@ struct Worker {
     }
 #undef GU
     ck(hipGetLastError());
+    HALO_MARK(3);
     if constexpr (Q)
       if (!fuse)
         quantize<<<pairs * ff / 128, 128>>>(hidden, quant);
+    HALO_MARK(4);
 #define DOWN(t)                                                                \
   case t:                                                                      \
     if (reuse && widest <= 4)                                                  \
@@ -245,6 +253,7 @@ struct Worker {
     }
 #undef DOWN
     ck(hipGetLastError());
+    HALO_MARK(5);
     out.count = pairs;
     if (direct) {
       ck(hipStreamSynchronize(nullptr));

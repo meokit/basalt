@@ -290,3 +290,25 @@ For a CUDA host with GFNI and AVX-512 VBMI such as the 9950X, configure
 the native build with `-DBASALT_IQ_GFNI=ON` to use the existing GFNI
 sign decoder. Keep that option off for binaries deployed to CPUs without
 GFNI. It is independent of the worker and reply format.
+
+### Offline worker profile
+
+Build with `bash build.sh profile` on gfx1151. Run from the staged
+weight directory with `HALO_ROTATE=1 /path/to/halo-profile 12 > run.csv`.
+This needs no USB4 endpoint. It preloads 32 experts per layer and rotates
+IDs between calls while preserving the requested multiplicity. Unset
+HALO_ROTATE to repeatedly use the same weights. Inputs are synthetic.
+Each shape alternates staged and mapped I/O with and without HIP events.
+The direct path also changes block geometry and can fuse hidden quantization.
+Avoid concurrent workloads when measuring.
+
+All durations are microseconds. For latency use events=0 wall (worker
+batch through output completion) plus reduce (CPU weighted sum). These
+exclude disk loading and USB4. For events=1 the host clock splits wall
+into prep, h2d, submit and join. The blocking join includes outstanding
+GPU work and the staged output copy. GPU events span input quantization,
+gate/up with SwiGLU, hidden quantization and down projection. These
+intervals overlap the host clock. They include event overhead. On mapped
+non-grouped batches with up to four pairs, hidden quantization is fused
+into gate, so the hidden interval only measures marker overhead. The
+normal worker compiles without markers.
