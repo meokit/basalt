@@ -22,7 +22,8 @@ struct Ring {
   Clock::time_point until{};
   unsigned spin = 0;
   static constexpr unsigned page = 4096;
-  Ring(int f, unsigned spin_us) : fd(f), spin(spin_us) {
+  const bool direct_rx;
+  Ring(int f, unsigned spin_us, bool rx) : fd(f), spin(spin_us), direct_rx(rx) {
     check(ioctl(fd, TBSTREAM_ZC_ENABLE) == 0 &&
               ioctl(fd, TBSTREAM_ZC_GET_INFO, &info) == 0,
           "enable stream ring");
@@ -104,7 +105,7 @@ struct Ring {
             "non-contiguous RX, check stream driver");
     }
     const auto *src = base + size + first * page;
-    if (first + held <= info.ring_size && batched(r->reserved) &&
+    if (direct_rx && first + held <= info.ring_size && batched(r->reserved) &&
         (r->reserved & ~255u) != batch_fp) {
       for (size_t t = 1; t < want / sizeof(Request); t++)
         memcpy(r + t, src + t * sizeof(Request), offsetof(Request, x));

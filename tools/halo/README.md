@@ -353,7 +353,9 @@ first. The host must send each batch as one write, with full non-final
 frames. A fragmented request fails closed. RX remains posted to the
 application until computation completes. Wraparound and reduced replies
 use staging as needed. The experimental DMA worker may regress wide
-requests. Leave HALO_DMA unset for stream I/O.
+requests. Use `HALO_DMA=tx` with `HALO_DIRECT=1` to stage inputs and write eligible
+output rows directly to the TX ring. Wrapped replies and CPU reductions
+use the copy path. Leave HALO_DMA unset for stream I/O.
 
 `HALO_PERSIST=1` selects a cooperative wave32 grid for mapped Q8 MMVQ
 with at most four pairs, without reuse or paired projections. It cannot

@@ -384,16 +384,21 @@ int main(int argc, char **argv) try {
     unsigned spin = 0;
     if (const char *v = getenv("HALO_POLL_US"))
       spin = std::min(2000ul, std::stoul(v));
+    const char *mode = getenv("HALO_DMA");
+    const bool tx_only = mode && std::string(mode) == "tx";
+    const bool use_dma = tx_only || (mode && std::string(mode) == "1");
 #ifdef HALO_ZC
+    unsigned long direct_count = 0;
     std::unique_ptr<Ring> dma;
-    if (getenv("HALO_DMA") && std::string(getenv("HALO_DMA")) == "1") {
+    if (use_dma) {
       check(w.direct && !w.persist,
             "DMA requires direct worker without resident grid");
-      dma = std::make_unique<Ring>(fd, spin);
+      dma = std::make_unique<Ring>(fd, spin, !tx_only);
+      fprintf(stderr, "DMA mode=%s\n", mode);
       w.ring = dma.get();
     }
 #else
-    check(!getenv("HALO_DMA") || std::string(getenv("HALO_DMA")) != "1",
+    check(!use_dma,
           "rebuild with worker-dma");
 #endif
     fprintf(stderr, "listening session=%d\n", session + 1);
@@ -431,6 +436,8 @@ int main(int argc, char **argv) try {
     auto send = [&](void *data, size_t bytes, bool rows = false) {
 #ifdef HALO_ZC
       if (dma) {
+        if (rows && w.tx_direct && ++direct_count % 4096 == 0)
+          fprintf(stderr, "DMA direct replies=%lu\n", direct_count);
         dma->send(data, bytes, rows && w.tx_direct);
         return;
       }
