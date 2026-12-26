@@ -7,6 +7,16 @@
 
 namespace basalt::models::deepseek41 {
 namespace {
+// With file misses handled by Halo, a frequently used pinned expert can
+// move off the CPU earlier. Keep the usual admission policy for batches.
+int single_file_uses(HaloRows& halo, int rows) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("BASALT_HALO_FAST_ADMIT");
+        return v && v[0] == '1' && v[1] == 0;
+    }();
+    return enabled && rows == 1 && halo.mask() ? 3 : 0;
+}
+
 struct RouteCounts {
     const char* path = nullptr;
     std::vector<uint64_t> counts;
@@ -370,7 +380,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     if (reading) {
         if (!tier_->run_reading_cpu(tl, h_x_, lk, start, tok, row, h_rows_, err)) return false;
     }
-    if (cpu || reading) tier_->promote(tl, lk);
+    if (cpu || reading) tier_->promote(tl, lk, single_file_uses(halo_rows, T));
     // When direct P2P signaling orders the primary weighted sum and gap event behind the peer scatter, return before
     // spinning on the peer stream so the host queues the next layer's head graph while both cards finish this layer;
     // the next layer's prepare_for_copy_pump (or end_window) drains the peer stream before reusing staging or slots.
@@ -685,7 +695,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     if (reading) {
         if (!tier_->run_reading_cpu(tl, h_x_, lk, nullptr, nullptr, nullptr, h_rows_, err)) return false;
     }
-    if (cpu || reading) tier_->promote(tl, lk);
+    if (cpu || reading) tier_->promote(tl, lk, single_file_uses(halo_rows, 1));
     // When direct P2P signaling orders the primary weighted sum and gap event behind the peer scatter, return before
     // spinning on the peer stream so the host queues the next layer's head graph while both cards finish this layer;
     // the next layer's prepare_for_copy_pump (or end_window) drains the peer stream before reusing staging or slots.

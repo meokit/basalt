@@ -196,3 +196,13 @@ Set `HALO_SPIN=1`
 to request HIP active waiting during GPU synchronization. This can reduce
 latency for single-expert calls at the cost of extra CPU use. It does
 not change the blocking USB4 read while waiting for the next request.
+
+### Single-row expert admission
+
+Set `BASALT_HALO_FAST_ADMIT=1` on the DeepSeek 4.1 host alongside
+`BASALT_HALO=mmq` to let a pinned CPU expert compete for GPU residency
+after three uses in the file-backed tier, instead of twelve. Existing
+victim protection and promotion limits still apply. Only single-row
+windows use this threshold. Usage counters and resident experts are shared
+with later requests. A change in compute device can change rounding and
+generated text. Leave the option unset for the original policy.

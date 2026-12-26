@@ -983,12 +983,18 @@ void ExpertTier::release_fetch(cudaStream_t main) {
     if (fetch_scratch_banks_ > 1) fetch_scratch_bank_ ^= 1;
 }
 
-void ExpertTier::promote(int layer, const Lookup& lk) {
+void ExpertTier::promote(int layer, const Lookup& lk, int file_uses) {
+    const int threshold = file_uses > 0 ? file_uses : core::policy::kPromoteUses;
     if (s_.diag_tier_frozen) return;
     for (int i = 0; i < lk.k; ++i) {
         if (lk.dev[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i]) || !cuda_pinned(layer)) continue;   // pinned sources only
         // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
-        if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) continue;
+        if (reads_.is_open() && s_.admit_uses == 0) {
+            auto& uses = uses_[(size_t) layer * n_expert_ + lk.experts[i]];
+            if (!core::policy::count_use(uses, threshold)) continue;
+        } else if (!lk.again[i]) {
+            continue;
+        }
         if (move_to_peer(layer, lk.experts[i], lk.host[i])) continue;
         if (s_.admit_margin > 0 && !looks_.empty()) {   // only an expert looked up enough more than its main-card victim
             uint64_t best = 0;

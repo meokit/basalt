@@ -377,7 +377,8 @@ public:
     void release_fetch(cudaStream_t main);
     /// Queues the pinned misses the CPU computed that missed before within kPromoteWindow tokens for a copy into the
     /// VRAM tier (side stream, off the token path, in pieces).
-    void promote(int layer, const Lookup& lk);
+    /// A positive file_uses overrides the file-backed tier's default admission count for this call only.
+    void promote(int layer, const Lookup& lk, int file_uses = 0);
 
     /// The copies under way land: every expert is in its place. A prompt reads the places, so it comes first.
     void settle();
