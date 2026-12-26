@@ -31,6 +31,7 @@ struct Worker {
   // The mapped reply is owned by this worker. The blocking stream write
   // finishes before the next request can overwrite it.
   bool direct = false;
+  bool paired = false;
   block_q8_1 *quant = nullptr;
   Layer table[layers]{};
   int fd = -1;
@@ -74,6 +75,8 @@ struct Worker {
     const std::string arch(prop.gcnArchName);
     direct = mode ? std::string(mode) == "1"
                   : arch.substr(0, arch.find(':')) == "gfx1151";
+    const char *pair_mode = std::getenv("HALO_PAIRED_GU");
+    paired = direct && pair_mode && std::string(pair_mode) == "1";
     ck(hipMalloc(&x, sizeof(Row)));
     ck(hipMalloc(&hidden, pairs_max * ff * sizeof(float)));
     ck(hipMalloc(&gpu_inputs, sizeof(Inputs)));
@@ -90,8 +93,8 @@ struct Worker {
     }
     ck(hipMalloc(&quant, (pairs_max * ff + 4 * ff) / 32 * sizeof(block_q8_1)));
     ck(hipMalloc(&y, pairs_max * sizeof(Row)));
-    fprintf(stderr, "ready %s slots=%zu max_bytes=%lu direct=%d\n", prop.gcnArchName,
-            cache.size(), capacity * cache.size(), int(direct));
+    fprintf(stderr, "ready %s slots=%zu max_bytes=%lu direct=%d paired=%d\n", prop.gcnArchName,
+            cache.size(), capacity * cache.size(), int(direct), int(paired));
   }
   ~Worker() {
     for (auto &s : cache)
@@ -212,7 +215,10 @@ struct Worker {
     HALO_MARK(2);
 #define GU(t)                                                                  \
   case t:                                                                      \
-    if (fuse)                                                                  \
+    if (fuse && paired)                                                        \
+      fused_gu<t, true>                                                        \
+          <<<dim3(ff / 32, pairs), threads>>>(device, quant, first.clamp, hq); \
+    else if (fuse)                                                             \
       fused_gu<t>                                                              \
           <<<dim3(ff / 32, pairs), threads>>>(device, quant, first.clamp, hq); \
     else if (reuse && widest <= 4)                                             \
@@ -221,6 +227,9 @@ struct Worker {
     else if (reuse)                                                            \
       grouped<t, true, false><<<dim3(ff / waves, tiles), waves * 32>>>(        \
           device, quant, 0, first.clamp, hidden);                              \
+    else if (paired && direct && Q && n <= 4)                                  \
+      batch_gu<t, Q, true><<<dim3(ff / waves, pairs), waves * 32>>>(           \
+          device, quant, first.clamp, hidden);                                 \
     else                                                                       \
       batch_gu<t, Q><<<dim3(ff / waves, pairs), waves * 32>>>(                 \
           device, quant, first.clamp, hidden);                                 \

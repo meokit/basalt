@@ -314,3 +314,14 @@ intervals overlap the host clock. They include event overhead. On mapped
 non-grouped batches with up to four pairs, hidden quantization is fused
 into gate, so the hidden interval only measures marker overhead. The
 normal worker compiles without markers.
+
+### Paired gate and up projections
+
+Set `HALO_PAIRED_GU=1` on a mapped worker to test this path. It defaults
+to off. Q8 batches with up to four active tokens interleave gate and up
+accumulation when each expert is used once. The two projections share
+the input pointer and preserve the original accumulation order within
+each dot product. This applies to both fused and standalone gate kernels.
+MMQ frames with shared experts keep their grouped kernel. The staged
+path remains the reference for the bytewise I/O test, which also covers
+three distinct experts per token to exercise the standalone kernel.

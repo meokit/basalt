@@ -67,9 +67,36 @@ __device__ inline float qdot(const Byte *p, const block_q8_1 *x, int lane) {
     sum += __shfl_down(sum, j, 32);
   return sum;
 }
+// Accumulate both matrices with the same lane mapping and rounding
+// order, exposing the common Q8 input to the compiler.
+template <int T>
+__device__ inline float gu_slice(const Byte *p, const block_q8_1 *x,
+                                 int b, int slice) {
+  static_assert(T == 16 || T == 19 || T == 22);
+  if constexpr (T == 16) return vec_dot_iq2_xxs_q8_1(p, x, b, slice);
+  if constexpr (T == 19) return vec_dot_iq1_s_q8_1(p, x, b, slice);
+  if constexpr (T == 22) return vec_dot_iq2_s_q8_1(p, x, b, slice);
+}
+template <int T>
+__device__ inline void gu_pair(const Byte *g, const Byte *u,
+                               const block_q8_1 *x, int lane,
+                               float &a, float &b) {
+  constexpr int width = T == 19 ? QI1_S : T == 16 ? QI2_XXS / 2 : QI2_S / 2;
+  const int slice = (T == 19 ? 1 : 2) * (lane % width);
+  a = b = 0;
+  for (int i = lane / width; i < dim / 256; i += 32 / width) {
+    const auto *q = x + i * 8;
+    a += gu_slice<T>(g, q, i, slice);
+    b += gu_slice<T>(u, q, i, slice);
+  }
+  for (int j = 16; j; j >>= 1) {
+    a += __shfl_down(a, j, 32);
+    b += __shfl_down(b, j, 32);
+  }
+}
 // One wave per output row. Compact token/expert pairs allow different
 // route counts per token and noncontiguous, independently cached weights.
-template <int T, bool Q>
+template <int T, bool Q, bool Dual = false>
 __device__ inline float gu_row(const Inputs *in, const block_q8_1 *q,
                                float limit, int i, int r, int lane) {
   Pair a = in->pairs[i];
@@ -78,8 +105,11 @@ __device__ inline float gu_row(const Inputs *in, const block_q8_1 *q,
   float vg, vu;
   if constexpr (Q) {
     auto x = q + a.token * (dim / 32);
-    vg = qdot<T, dim>(g, x, lane);
-    vu = qdot<T, dim>(u, x, lane);
+    if constexpr (Dual) gu_pair<T>(g, u, x, lane, vg, vu);
+    else {
+      vg = qdot<T, dim>(g, x, lane);
+      vu = qdot<T, dim>(u, x, lane);
+    }
   } else {
     auto x = reinterpret_cast<const float *>(in->x) + a.token * dim;
     vg = dot<T, dim>(g, x, lane);
@@ -93,25 +123,25 @@ __device__ inline float gu_row(const Inputs *in, const block_q8_1 *q,
   }
   return vg / (1.f + expf(-vg)) * vu;
 }
-template <int T, bool Q>
+template <int T, bool Q, bool Dual = false>
 __global__ void batch_gu(const Inputs *in, const block_q8_1 *q, float limit,
                          float *hidden) {
   const int i = blockIdx.y,
             r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-  const float v = gu_row<T, Q>(in, q, limit, i, r, threadIdx.x % 32);
+  const float v = gu_row<T, Q, Dual>(in, q, limit, i, r, threadIdx.x % 32);
   if (threadIdx.x % 32 == 0)
     hidden[i * ff + r] = v;
 }
 
 // Each block owns one full Q8_1 group. Its first wave packs the 32
 // SwiGLU results with the same reduction order as the separate kernel.
-template <int T>
+template <int T, bool Dual = false>
 __global__ void fused_gu(const Inputs *in, const block_q8_1 *q, float limit,
                          block_q8_1 *dest) {
   __shared__ float values[32];
   const int lane = threadIdx.x % 32, i = blockIdx.y, base = blockIdx.x * 32;
   for (int j = threadIdx.x / 32; j < 32; j += blockDim.x / 32) {
-    float v = gu_row<T, true>(in, q, limit, i, base + j, lane);
+    float v = gu_row<T, true, Dual>(in, q, limit, i, base + j, lane);
     if (!lane)
       values[j] = v;
   }
