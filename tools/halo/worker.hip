@@ -1,14 +1,94 @@
-#include <chrono>
+#include "lds.hpp"
 #include "mmq.hpp"
 #include "persistent.hpp"
 #include "stream.hpp"
 #include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <list>
 #include <memory>
 #include <new>
 #include <sys/stat.h>
 #include <vector>
+namespace halo {
+template <int T> __device__ inline const unsigned *book() {
+  if constexpr (T == 16)
+    return (const unsigned *)iq2xxs_grid;
+  if constexpr (T == 17)
+    return (const unsigned *)iq2xs_grid;
+  if constexpr (T == 18)
+    return (const unsigned *)iq3xxs_grid;
+  if constexpr (T == 19)
+    return (const unsigned *)iq1s_grid_gpu;
+  if constexpr (T == 22)
+    return (const unsigned *)iq2s_grid;
+  return nullptr;
+}
+template <int T, int N>
+__device__ inline float ldq(const Byte *p, const block_q8_1 *x, int lane,
+                            const unsigned *tab) {
+  constexpr int stride = T == 19 ? 1 : 2;
+  constexpr int width = T == 19   ? QI1_S
+                        : T == 16 ? QI2_XXS / 2
+                        : T == 17 ? QI2_XS / 2
+                        : T == 18 ? QI3_XXS / 2
+                                  : QI2_S / 2;
+  int j = stride * (lane % width);
+  float a = 0;
+  for (int b = lane / width; b < N / 256; b += 32 / width) {
+    auto y = x + 8 * b;
+    if constexpr (T == 16)
+      a += lds_dot_iq2_xxs_q8_1(p, y, b, j, tab);
+    if constexpr (T == 17)
+      a += lds_dot_iq2_xs_q8_1(p, y, b, j, tab);
+    if constexpr (T == 18)
+      a += lds_dot_iq3_xxs_q8_1(p, y, b, j, tab);
+    if constexpr (T == 19)
+      a += lds_dot_iq1_s_q8_1(p, y, b, j, tab);
+    if constexpr (T == 22)
+      a += lds_dot_iq2_s_q8_1(p, y, b, j, tab);
+  }
+  for (int i = 16; i; i /= 2)
+    a += __shfl_down(a, i, 32);
+  return a;
+}
+template <int T, bool GU, int R>
+__global__ void expert_lds(const Inputs *in, const block_q8_1 *q, int off,
+                           float *out, float limit = 7) {
+  constexpr int M = GU ? ff : dim, N = GU ? dim : ff;
+  constexpr int words = T == 16 ? 512 : T == 17 ? 1024 : T == 18 ? 256 : 2048;
+  __shared__ __align__(8) unsigned tab[words];
+  {
+    for (int i = threadIdx.x; i < words; i += blockDim.x)
+      tab[i] = book<T>()[i];
+    __syncthreads();
+  }
+  int lane = threadIdx.x % 32, i = blockIdx.y;
+  auto p = in->pairs[i];
+  const Byte *w = p.weight;
+  auto x = q + (GU ? p.token : i) * (N / 32);
+#pragma unroll
+  for (int j = 0; j < R; j++) {
+    int r = (blockIdx.x * R + j) * (blockDim.x / 32) + threadIdx.x / 32;
+    auto g = w + (GU ? 0 : off) + r * (N / 256) * block(T);
+    auto u = g + blocks * block(T);
+    float a, b;
+    a = ldq<T, N>(g, x, lane, tab);
+    if constexpr (GU)
+      b = ldq<T, N>(u, x, lane, tab);
+    if (!lane) {
+      if constexpr (GU) {
+        if (limit > 0) {
+          a = fminf(a, limit);
+          b = fminf(limit, fmaxf(-limit, b));
+        }
+        a = a / (1.f + expf(-a)) * b;
+      }
+      out[i * M + r] = a;
+    }
+  }
+}
+} // namespace halo
 using namespace halo;
 static void ck(hipError_t e) {
   if (e != hipSuccess)
@@ -159,7 +239,7 @@ struct Worker {
         victim->data = nullptr;
         allocated -= victim->bytes;
       }
-      check(allocated + bytes <= (104ull << 30), "mapped pool exceeds 104 GiB");
+      check(allocated + bytes <= (111ull << 30), "mapped pool exceeds 111 GiB");
       ck(hipHostMalloc(&victim->data, bytes, hipHostMallocMapped));
       victim->bytes = bytes;
       allocated += bytes;
@@ -252,6 +332,9 @@ struct Worker {
     // decode batch tail on gfx1151. Quantization keeps its own grid.
     const int waves = direct && Q && n <= 4 ? 2 : 4;
     static_assert(ff % 4 == 0 && dim % 4 == 0);
+    // Only use LDS when the ungrouped window is large enough to amortize staging.
+    const bool use_lds = Q && direct && !reuse && n <= 4 && pairs >= 5 &&
+                         (first.layer < 10 || first.layer >= 20);
     HALO_MARK(0);
     if (!direct)
       ck(hipMemcpy(device, &host, offsetof(Inputs, x) + n * sizeof(Row),
@@ -268,7 +351,10 @@ struct Worker {
     HALO_MARK(2);
 #define GU(t)                                                                  \
   case t:                                                                      \
-    if (fuse && paired)                                                        \
+    if (use_lds && !fuse)                                                      \
+      expert_lds<t, true, 4><<<dim3(ff / 32, pairs), 256>>>(                   \
+          device, quant, 0, hidden, first.clamp);                              \
+    else if (fuse && paired)                                                   \
       fused_gu<t, true>                                                        \
           <<<dim3(ff / 32, pairs), threads>>>(device, quant, first.clamp, hq); \
     else if (fuse)                                                             \
@@ -299,7 +385,10 @@ struct Worker {
     HALO_MARK(4);
 #define DOWN(t)                                                                \
   case t:                                                                      \
-    if (reuse && widest <= 4)                                                  \
+    if (use_lds && t != 10)                                                    \
+      expert_lds<t, false, 8>                                                  \
+          <<<dim3(dim / 64, pairs), 256>>>(device, hq, off, result);           \
+    else if (reuse && widest <= 4)                                             \
       grouped<t, false, true><<<dim3(dim / waves, tiles), waves * 32>>>(       \
           device, quant, off, 0, result);                                      \
     else if (reuse)                                                            \
@@ -373,7 +462,7 @@ struct Worker {
 int main(int argc, char **argv) try {
   check(argc == 2 || argc == 3, "usage: halo-worker CACHE_SLOTS [PRELOAD]");
   int slots = std::stoi(argv[1]);
-  check(slots >= top && slots <= 10800, "cache slots outside 6..10800");
+  check(slots >= top && slots <= 11600, "cache slots outside 6..11600");
   if (const char *spin = std::getenv("HALO_SPIN");
       spin && std::string(spin) == "1")
     ck(hipSetDeviceFlags(hipDeviceScheduleSpin));

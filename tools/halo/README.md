@@ -45,7 +45,10 @@ both runs. The pack stays on the CUDA host.
    from the local GPUs and RAM at startup. Run the baseline, then stop it.
 2. Copy the list to the worker directory on Halo. For the measured 10,040
    entries run `./halo-worker 10100 list`. Wait for the preloaded message.
-   The slot limit is 10,800 and the mapped weight budget is 104 GiB.
+   The slot limit is 11,600 and the mapped weight budget is 111 GiB.
+   Direct Q8 batches of up to four rows stage IQ codebooks in LDS for
+   five or more distinct assignments without reuse outside layers 10–19.
+   Grouped reuse and Q2_K down projections keep their existing kernels.
    Allow extra memory for ROCm and the OS. For a smaller pool omit the
    list or supply a subset. File reads on a miss can dominate latency.
 3. Start the host with `BASALT_HALO=1 bin/basalt serve --config /path/to/config.json`.
